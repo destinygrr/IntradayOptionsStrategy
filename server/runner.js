@@ -1,6 +1,6 @@
 // server/runner.js
 // Ravikiran BOT — Main Entry Point
-// Single job that loops every 60 seconds from 9:15 AM to 3:15 PM IST
+// Single job — loops every 60s — sends max 3 alerts per trade
 'use strict';
 
 const upstoxService                 = require('./upstoxService');
@@ -8,46 +8,76 @@ const signalEngine                  = require('./services/signalEngine');
 const { readJournal, writeJournal } = require('./services/journalStore');
 const https                         = require('https');
 
-// ─── Sleep helper ─────────────────────────────────────────────────────────────
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// ─── Constants ────────────────────────────────────────────────────────────────
+const LOT_SIZE   = 65;
+const TRAIL_MTM  = 1000;
+const TARGET_PCT = 0.20;
+const SL_PCT     = 0.15;
+const ATM_DELTA  = 0.5;
 
-// ─── Round spot to nearest 50 → TRUE ATM strike ──────────────────────────────
+// ─── Active trade state (in-memory) ──────────────────────────────────────────
+let activeSignal = null;
+// activeSignal shape:
+// {
+//   direction    : 'CE' | 'PE'
+//   atmStrike    : number
+//   entryPremium : number
+//   slPrice      : number
+//   trailPrice   : number
+//   targetPrice  : number
+//   trailHit     : boolean
+//   entryTime    : string
+// }
+
+// ─── Sleep ────────────────────────────────────────────────────────────────────
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+// ─── IST helpers ─────────────────────────────────────────────────────────────
+function getISTDate() {
+  return new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
+}
+function getISTTimeStr() {
+  return getISTDate().toLocaleTimeString('en-IN', {
+    hour: '2-digit', minute: '2-digit', hour12: true,
+  });
+}
+
+// ─── ATM strike ──────────────────────────────────────────────────────────────
 function getATMStrike(spot) {
   return Math.round(spot / 50) * 50;
 }
 
-// ─── IST time helper ──────────────────────────────────────────────────────────
-function getISTDate() {
-  return new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Kolkata' }));
-}
-
-// ─── Market Hours Check ───────────────────────────────────────────────────────
+// ─── Market hours ─────────────────────────────────────────────────────────────
 function isMarketOpen() {
   const ist  = getISTDate();
   const day  = ist.getDay();
-  const hour = ist.getHours();
-  const min  = ist.getMinutes();
-  const time = hour * 100 + min;
-
+  const time = ist.getHours() * 100 + ist.getMinutes();
   console.log(`🕐 IST check: day=${day} time=${time}`);
-
-  if (day === 0 || day === 6)  return false;  // Weekend
-  if (time < 915)              return false;  // Before 9:15 AM
-  if (time >= 1515)            return false;  // After 3:15 PM
+  if (day === 0 || day === 6) return false;
+  if (time < 915)             return false;
+  if (time >= 1515)           return false;
   return true;
 }
 
-// ─── Telegram Sender ──────────────────────────────────────────────────────────
+// ─── Get live premium for a specific strike+type from option chain ────────────
+function getLivePremium(optionChain, strike, type) {
+  const rows = optionChain?.filtered?.data || [];
+  const row  = rows.find(r => r.strikePrice === strike);
+  if (!row) return null;
+  return row[type]?.lastPrice ?? null;
+}
+
+// ─── Telegram sender ──────────────────────────────────────────────────────────
 function sendTelegram(message) {
   return new Promise((resolve, reject) => {
     const token   = process.env.TELEGRAM_BOT_TOKEN;
     const chat_id = process.env.TELEGRAM_CHAT_ID;
     if (!token || !chat_id) {
-      console.warn('⚠️  Telegram credentials missing — skipping alert.');
+      console.warn('⚠️  Telegram credentials missing.');
       return resolve();
     }
     const body = JSON.stringify({ chat_id, text: message, parse_mode: 'HTML' });
-    const req = https.request({
+    const req  = https.request({
       hostname : 'api.telegram.org',
       path     : `/bot${token}/sendMessage`,
       method   : 'POST',
@@ -57,8 +87,8 @@ function sendTelegram(message) {
       },
     }, (res) => {
       let data = '';
-      res.on('data', chunk => data += chunk);
-      res.on('end',  ()    => resolve(data));
+      res.on('data', c => data += c);
+      res.on('end',  () => resolve(data));
     });
     req.on('error', reject);
     req.write(body);
@@ -66,105 +96,53 @@ function sendTelegram(message) {
   });
 }
 
-// ─── Build Telegram Message ───────────────────────────────────────────────────
-function buildMessage(signal) {
-  const ist     = getISTDate();
-  const timeStr = ist.toLocaleTimeString('en-IN', {
-    hour   : '2-digit',
-    minute : '2-digit',
-    hour12 : true,
-  });
-
+// ─── Build ENTRY alert ────────────────────────────────────────────────────────
+function buildEntryMessage(signal, atmStrike, optType, premium) {
   const score     = signal.totalScore;
   const scoreSign = score > 0 ? `+${score}` : `${score}`;
   const stars     = signal.confidence === 'HIGH' ? '⭐⭐' : '⭐';
-
   const spot      = signal.spotPrice || 0;
-  const atmStrike = getATMStrike(spot);
-  const optType   = score > 0 ? 'CE' : 'PE';
 
-  const rec     = signal.strikeRecommendation?.intraday || {};
-  const premium = rec.premium ?? null;
-
-  // ── SL = 15% loss ──
-  const LOT_SIZE   = 65;
-  const TRAIL_MTM  = 1000;
-  const TARGET_PCT = 0.20;
-  const ATM_DELTA  = 0.5;
-
-  const slPrice       = typeof premium === 'number'
-                        ? parseFloat((premium * 0.85).toFixed(2))
-                        : null;
-  const slPremiumDrop = typeof premium === 'number' && slPrice !== null
-                        ? parseFloat((premium - slPrice).toFixed(2))
-                        : null;
-  const slSpotMove    = slPremiumDrop !== null
-                        ? Math.round(slPremiumDrop / ATM_DELTA)
-                        : null;
+  const slPrice       = parseFloat((premium * (1 - SL_PCT)).toFixed(2));
+  const slDrop        = parseFloat((premium - slPrice).toFixed(2));
+  const slSpotMove    = Math.round(slDrop / ATM_DELTA);
   const slDirection   = optType === 'PE' ? +1 : -1;
-  const slSpotPrice   = slSpotMove !== null
-                        ? (atmStrike + (slDirection * slSpotMove)).toLocaleString('en-IN')
-                        : null;
-  const slPrem        = slPrice !== null
-                        ? `₹${slPrice} (15% loss on ₹${premium})`
-                        : 'N/A';
+  const slSpotPrice   = (atmStrike + slDirection * slSpotMove).toLocaleString('en-IN');
 
-  // ── Target = 20% profit ──
-  const targetPrice = typeof premium === 'number'
-                      ? parseFloat((premium * (1 + TARGET_PCT)).toFixed(2))
-                      : null;
-  const targetPremiumMove = typeof premium === 'number'
-                      ? (premium * TARGET_PCT)
-                      : null;
-  const targetSpotMove    = targetPremiumMove !== null
-                      ? Math.round(targetPremiumMove / ATM_DELTA)
-                      : null;
-  const targetDirection   = optType === 'PE' ? -1 : +1;
-  const targetSpotPrice   = targetSpotMove !== null
-                      ? (atmStrike + (targetDirection * targetSpotMove)).toLocaleString('en-IN')
-                      : null;
+  const targetPrice   = parseFloat((premium * (1 + TARGET_PCT)).toFixed(2));
+  const targetMove    = parseFloat((premium * TARGET_PCT).toFixed(2));
+  const targetSpotMv  = Math.round(targetMove / ATM_DELTA);
+  const tgtDirection  = optType === 'PE' ? -1 : +1;
+  const targetSpot    = (atmStrike + tgtDirection * targetSpotMv).toLocaleString('en-IN');
 
-  // ── Trail = ₹1000 MTM on 65 lot ──
-  const trailTriggerPrice = typeof premium === 'number'
-                      ? parseFloat((premium + (TRAIL_MTM / LOT_SIZE)).toFixed(2))
-                      : null;
-  const trailPremiumMove  = TRAIL_MTM / LOT_SIZE;
-  const trailSpotMove     = Math.round(trailPremiumMove / ATM_DELTA);
-  const trailSpotPrice    = typeof premium === 'number'
-                      ? (atmStrike + (targetDirection * trailSpotMove)).toLocaleString('en-IN')
-                      : null;
+  const trailPrice    = parseFloat((premium + TRAIL_MTM / LOT_SIZE).toFixed(2));
+  const trailMove     = TRAIL_MTM / LOT_SIZE;
+  const trailSpotMv   = Math.round(trailMove / ATM_DELTA);
+  const trailSpot     = (atmStrike + tgtDirection * trailSpotMv).toLocaleString('en-IN');
 
-  // ── Rule breakdown ──
   const r   = signal.ruleResults || [];
-  const fmt = (val) => {
-    if (val === undefined || val === null) return 'N/A';
-    return val > 0 ? `+${val}` : `${val}`;
-  };
+  const fmt = v => v == null ? 'N/A' : (v > 0 ? `+${v}` : `${v}`);
+  const vix = signal.marketSnapshot?.vix?.value ?? 'N/A';
 
-  const vixVal  = signal.marketSnapshot?.vix?.value ?? 'N/A';
-  const spotStr = spot
-                  ? `₹${Number(spot).toLocaleString('en-IN')}`
-                  : 'N/A';
-
-  return `🎯 <b>Ravikiran BOT</b>
+  return `🎯 <b>Ravikiran BOT — ENTRY SIGNAL</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
 Signal     : <b>${signal.signal}</b>
 Confidence : ${signal.confidence} ${stars}
 Score      : ${scoreSign} / 10
 ━━━━━━━━━━━━━━━━━━━━━━━
-Spot Price : ${spotStr}
+Spot Price : ₹${Number(spot).toLocaleString('en-IN')}
 Strike     : ${atmStrike} ${optType} (ATM)
-Premium    : ${typeof premium === 'number' ? `₹${premium}` : 'N/A'}
+Premium    : ₹${premium}
 ━━━━━━━━━━━━━━━━━━━━━━━
-Stop Loss  : ${slPrem}
-            📍 Spot SL    : ${slSpotPrice ?? 'N/A'} (${slSpotMove ?? '?'} pts)
-            Exit if premium ₹${slPrice ?? 'N/A'} OR spot hits ${slSpotPrice ?? 'N/A'}
+Stop Loss  : ₹${slPrice} (15% loss on ₹${premium})
+            📍 Spot SL    : ${slSpotPrice} (${slSpotMove} pts)
+            Exit if premium ₹${slPrice} OR spot hits ${slSpotPrice}
 ━━━━━━━━━━━━━━━━━━━━━━━
-Target     : ₹${targetPrice ?? 'N/A'} (20% profit on ₹${premium})
-            📍 Spot target : ${targetSpotPrice ?? 'N/A'} (${targetSpotMove ?? '?'} pts)
+Target     : ₹${targetPrice} (20% profit on ₹${premium})
+            📍 Spot target : ${targetSpot} (${targetSpotMv} pts)
 ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─
-Trail SL   : When premium hits ₹${trailTriggerPrice ?? 'N/A'} (₹1,000 MTM / 65 lot)
-            📍 Spot trail  : ${trailSpotPrice ?? 'N/A'} (${trailSpotMove ?? '?'} pts)
+Trail SL   : When premium hits ₹${trailPrice} (₹1,000 MTM / 65 lot)
+            📍 Spot trail  : ${trailSpot} (${trailSpotMv} pts)
             → Move SL to entry ₹${premium} at that point
             → Exit fully at 20% target
 ━━━━━━━━━━━━━━━━━━━━━━━
@@ -174,63 +152,76 @@ Max Pain   : ${fmt(r[1]?.score)}  (${r[1]?.value ?? ''})
 OI S/R     : ${fmt(r[2]?.score)}  (${r[2]?.value ?? ''})
 Change OI  : ${fmt(r[3]?.score)}  (${r[3]?.value ?? ''})
 IV Skew    : ${fmt(r[4]?.score)}  (${r[4]?.value ?? ''})
-VIX        : ${fmt(r[5]?.score)}  (VIX: ${vixVal})
+VIX        : ${fmt(r[5]?.score)}  (VIX: ${vix})
 Vol-OI     : ${fmt(r[6]?.score)}  (${r[6]?.value ?? ''})
 ━━━━━━━━━━━━━━━━━━━━━━━
-⏰ Time    : ${timeStr} IST
+⏰ Entry    : ${getISTTimeStr()} IST
 ⚠️ Exit by 3:15 PM IST
 📌 Manual Execution Only`;
 }
 
-// ─── Single signal run ────────────────────────────────────────────────────────
-async function runOnce() {
+// ─── Build TRAIL alert ────────────────────────────────────────────────────────
+function buildTrailMessage(active, currentPremium, spotPrice) {
+  return `🟡 <b>Ravikiran BOT — TRAIL SL ACTIVATED</b>
+━━━━━━━━━━━━━━━━━━━━━━━
+Strike     : ${active.atmStrike} ${active.direction} (ATM)
+━━━━━━━━━━━━━━━━━━━━━━━
+Entry Premium  : ₹${active.entryPremium}
+Current Premium: ₹${currentPremium}
+MTM Profit     : ₹${((currentPremium - active.entryPremium) * LOT_SIZE).toFixed(0)} (${LOT_SIZE} lot)
+━━━━━━━━━━━━━━━━━━━━━━━
+✅ ACTION : Move SL to entry ₹${active.entryPremium}
+            (No loss possible now!)
+Target still    : ₹${active.targetPrice} (20%)
+━━━━━━━━━━━━━━━━━━━━━━━
+⏰ Time    : ${getISTTimeStr()} IST
+📌 Manual Execution Only`;
+}
+
+// ─── Build TARGET alert ───────────────────────────────────────────────────────
+function buildTargetMessage(active, currentPremium, spotPrice) {
+  const profit = ((currentPremium - active.entryPremium) * LOT_SIZE).toFixed(0);
+  return `🟢 <b>Ravikiran BOT — TARGET HIT! EXIT NOW</b>
+━━━━━━━━━━━━━━━━━━━━━━━
+Strike     : ${active.atmStrike} ${active.direction} (ATM)
+━━━━━━━━━━━━━━━━━━━━━━━
+Entry Premium  : ₹${active.entryPremium}
+Exit Premium   : ₹${currentPremium}
+━━━━━━━━━━━━━━━━━━━━━━━
+✅ 20% TARGET HIT!
+MTM Profit     : ₹${profit} (${LOT_SIZE} lot)
+━━━━━━━━━━━━━━━━━━━━━━━
+📌 EXIT TRADE NOW
+⏰ Time    : ${getISTTimeStr()} IST`;
+}
+
+// ─── Build SL alert ───────────────────────────────────────────────────────────
+function buildSLMessage(active, currentPremium, spotPrice) {
+  const loss = ((active.entryPremium - currentPremium) * LOT_SIZE).toFixed(0);
+  const slType = active.trailHit ? 'TRAIL SL' : 'STOP LOSS';
+  return `🔴 <b>Ravikiran BOT — ${slType} HIT! EXIT NOW</b>
+━━━━━━━━━━━━━━━━━━━━━━━
+Strike     : ${active.atmStrike} ${active.direction} (ATM)
+━━━━━━━━━━━━━━━━━━━━━━━
+Entry Premium  : ₹${active.entryPremium}
+Exit Premium   : ₹${currentPremium}
+SL Level       : ₹${active.slPrice}
+━━━━━━━━━━━━━━━━━━━━━━━
+❌ STOP LOSS HIT!
+MTM Loss       : ₹${loss} (${LOT_SIZE} lot)
+━━━━━━━━━━━━━━━━━━━━━━━
+📌 EXIT TRADE NOW
+⏰ Time    : ${getISTTimeStr()} IST`;
+}
+
+// ─── Save to journal ──────────────────────────────────────────────────────────
+function saveToJournal(data) {
   try {
-    const [spotPrice, optionChain, vixRaw] = await Promise.all([
-      upstoxService.getSpotPrice(),
-      upstoxService.getOptionChain('NSE_INDEX|Nifty 50'),
-      upstoxService.getVIX(),
-    ]);
-
-    const vixData = typeof vixRaw === 'number'
-      ? { last: vixRaw, percentChange: 0 }
-      : (vixRaw || null);
-
-    console.log(`📈 Spot: ₹${spotPrice} | ATM: ${getATMStrike(spotPrice)} | VIX: ${vixData?.last ?? 'N/A'}`);
-
-    const signal   = signalEngine.generateSignal(optionChain, vixData, 'Nifty 50');
-    const absScore = Math.abs(signal.totalScore);
-
-    console.log(`🧠 Score: ${signal.totalScore} | Signal: ${signal.signal} | Confidence: ${signal.confidence}`);
-
-    if (absScore < 3) {
-      console.log(`📭 Score ${signal.totalScore} below ±3 — no alert.`);
-      return;
-    }
-
-    const message = buildMessage(signal);
-    console.log('📨 Sending Telegram alert...');
-    await sendTelegram(message);
-    console.log('✅ Telegram alert sent!');
-
-    const rec       = signal.strikeRecommendation?.intraday || {};
-    const atmStrike = getATMStrike(spotPrice);
-    const entries   = readJournal();
-    entries.push({
-      timestamp  : getISTDate().toISOString(),
-      score      : signal.totalScore,
-      signal     : signal.signal,
-      confidence : signal.confidence,
-      atmStrike,
-      type       : signal.totalScore > 0 ? 'CE' : 'PE',
-      premium    : rec.premium   ?? null,
-      spotPrice,
-      vix        : vixData?.last ?? null,
-    });
+    const entries = readJournal();
+    entries.push({ ...data, timestamp: getISTDate().toISOString() });
     writeJournal(entries);
-    console.log('📒 Signal saved to journal.');
-
-  } catch (err) {
-    console.error('❌ runOnce failed:', err.message);
+  } catch (e) {
+    console.error('Journal save failed:', e.message);
   }
 }
 
@@ -238,38 +229,131 @@ async function runOnce() {
 async function main() {
   console.log('🤖 Ravikiran BOT — loop started');
 
-  // Wait for market to open if started early
+  // Wait for market to open
   while (!isMarketOpen()) {
     const ist  = getISTDate();
-    const day  = ist.getDay();
-    if (day === 0 || day === 6) {
-      console.log('🕐 Weekend — exiting.');
-      process.exit(0);
+    if (ist.getDay() === 0 || ist.getDay() === 6) {
+      console.log('🕐 Weekend — exiting.'); process.exit(0);
     }
-    const hour = ist.getHours();
-    const min  = ist.getMinutes();
-    const time = hour * 100 + min;
+    const time = ist.getHours() * 100 + ist.getMinutes();
     if (time >= 1515) {
-      console.log('🕐 Market already closed for today — exiting.');
-      process.exit(0);
+      console.log('🕐 Market already closed — exiting.'); process.exit(0);
     }
-    console.log('⏳ Market not open yet — waiting 30 seconds...');
+    console.log('⏳ Waiting for market to open...');
     await sleep(30000);
   }
 
-  // Main loop — runs every 60 seconds until market closes
+  // ── Main loop ──
   while (isMarketOpen()) {
     console.log('\n─────────────────────────────────');
-    await runOnce();
-    console.log('⏳ Waiting 60 seconds for next run...');
+
+    try {
+      const [spotPrice, optionChain, vixRaw] = await Promise.all([
+        upstoxService.getSpotPrice(),
+        upstoxService.getOptionChain('NSE_INDEX|Nifty 50'),
+        upstoxService.getVIX(),
+      ]);
+
+      const vixData = typeof vixRaw === 'number'
+        ? { last: vixRaw, percentChange: 0 }
+        : (vixRaw || null);
+
+      const atmStrike = getATMStrike(spotPrice);
+      console.log(`📈 Spot: ₹${spotPrice} | ATM: ${atmStrike} | VIX: ${vixData?.last ?? 'N/A'}`);
+
+      // ── CASE 1: Active trade exists → monitor it ──
+      if (activeSignal) {
+        const livePremium = getLivePremium(optionChain, activeSignal.atmStrike, activeSignal.direction);
+        console.log(`👁️  Monitoring active trade: ${activeSignal.atmStrike} ${activeSignal.direction} | Live premium: ₹${livePremium} | SL: ₹${activeSignal.slPrice} | Target: ₹${activeSignal.targetPrice}`);
+
+        if (livePremium === null) {
+          console.log('⚠️  Could not fetch live premium — skipping this tick.');
+        } else {
+
+          // Check TARGET hit
+          if (livePremium >= activeSignal.targetPrice) {
+            console.log(`🟢 TARGET HIT! Premium ₹${livePremium} ≥ ₹${activeSignal.targetPrice}`);
+            await sendTelegram(buildTargetMessage(activeSignal, livePremium, spotPrice));
+            saveToJournal({ event: 'TARGET', ...activeSignal, exitPremium: livePremium, spotPrice });
+            activeSignal = null;  // Reset — look for next signal
+
+          // Check SL hit
+          } else if (livePremium <= activeSignal.slPrice) {
+            console.log(`🔴 SL HIT! Premium ₹${livePremium} ≤ ₹${activeSignal.slPrice}`);
+            await sendTelegram(buildSLMessage(activeSignal, livePremium, spotPrice));
+            saveToJournal({ event: 'SL_HIT', ...activeSignal, exitPremium: livePremium, spotPrice });
+            activeSignal = null;  // Reset — look for next signal
+
+          // Check TRAIL trigger (only once)
+          } else if (!activeSignal.trailHit && livePremium >= activeSignal.trailPrice) {
+            console.log(`🟡 TRAIL HIT! Premium ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
+            await sendTelegram(buildTrailMessage(activeSignal, livePremium, spotPrice));
+            // Move SL to entry — no loss possible now
+            activeSignal.slPrice   = activeSignal.entryPremium;
+            activeSignal.trailHit  = true;
+            saveToJournal({ event: 'TRAIL', ...activeSignal, currentPremium: livePremium, spotPrice });
+
+          } else {
+            console.log(`📊 Trade active — no trigger yet. Premium: ₹${livePremium}`);
+          }
+        }
+
+      // ── CASE 2: No active trade → look for new signal ──
+      } else {
+        const signal   = signalEngine.generateSignal(optionChain, vixData, 'Nifty 50');
+        const absScore = Math.abs(signal.totalScore);
+        console.log(`🧠 Score: ${signal.totalScore} | Signal: ${signal.signal}`);
+
+        if (absScore < 3) {
+          console.log(`📭 Score ${signal.totalScore} below ±3 — watching...`);
+        } else {
+          // New signal! Get entry premium from ATM strike
+          const optType      = signal.totalScore > 0 ? 'CE' : 'PE';
+          const entryPremium = getLivePremium(optionChain, atmStrike, optType)
+                               ?? signal.strikeRecommendation?.intraday?.premium
+                               ?? null;
+
+          if (!entryPremium) {
+            console.log('⚠️  Could not get entry premium — skipping.');
+          } else {
+            const slPrice    = parseFloat((entryPremium * (1 - SL_PCT)).toFixed(2));
+            const trailPrice = parseFloat((entryPremium + TRAIL_MTM / LOT_SIZE).toFixed(2));
+            const targetPrice= parseFloat((entryPremium * (1 + TARGET_PCT)).toFixed(2));
+
+            // Set active signal state
+            activeSignal = {
+              direction    : optType,
+              atmStrike,
+              entryPremium,
+              slPrice,
+              trailPrice,
+              targetPrice,
+              trailHit     : false,
+              entryTime    : getISTTimeStr(),
+            };
+
+            console.log(`📨 NEW SIGNAL! Sending entry alert...`);
+            console.log(`   Entry: ₹${entryPremium} | SL: ₹${slPrice} | Trail: ₹${trailPrice} | Target: ₹${targetPrice}`);
+            await sendTelegram(buildEntryMessage(signal, atmStrike, optType, entryPremium));
+            saveToJournal({ event: 'ENTRY', score: signal.totalScore, signal: signal.signal, confidence: signal.confidence, ...activeSignal, spotPrice, vix: vixData?.last });
+            console.log('✅ Entry alert sent!');
+          }
+        }
+      }
+
+    } catch (err) {
+      console.error('❌ Loop error:', err.message);
+    }
+
+    console.log('⏳ Next check in 60 seconds...');
     await sleep(60000);
   }
 
-  console.log('🏁 Market closed at 3:15 PM IST — Ravikiran BOT shutting down.');
+  console.log('🏁 Market closed — Ravikiran BOT shutting down.');
   process.exit(0);
 }
 
 main().catch(err => {
-  console.error('❌ Fatal error:', err);
+  console.error('❌ Fatal:', err);
   process.exit(1);
 });
