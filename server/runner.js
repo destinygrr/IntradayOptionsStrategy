@@ -8,12 +8,12 @@ const signalEngine                  = require('./services/signalEngine');
 const { readJournal, writeJournal } = require('./services/journalStore');
 const https                         = require('https');
 
-// ─── Round spot to nearest 50 → TRUE ATM strike ─────────────────────────────
+// ─── Round spot to nearest 50 → TRUE ATM strike ──────────────────────────────
 function getATMStrike(spot) {
   return Math.round(spot / 50) * 50;
 }
 
-// ─── Telegram Sender ─────────────────────────────────────────────────────────
+// ─── Telegram Sender ──────────────────────────────────────────────────────────
 function sendTelegram(message) {
   return new Promise((resolve, reject) => {
     const token   = process.env.TELEGRAM_BOT_TOKEN;
@@ -70,44 +70,56 @@ function buildMessage(signal) {
   const scoreSign = score > 0 ? `+${score}` : `${score}`;
   const stars     = signal.confidence === 'HIGH' ? '⭐⭐' : '⭐';
 
-  // ── FIX 1: TRUE ATM = spot rounded to nearest 50 ──
-  const spot    = signal.spotPrice || 0;
+  // TRUE ATM = spot rounded to nearest 50
+  const spot      = signal.spotPrice || 0;
   const atmStrike = getATMStrike(spot);
   const optType   = score > 0 ? 'CE' : 'PE';
 
-  // Get premium from signalEngine rec (still useful for price)
+  // Premium from signalEngine
   const rec     = signal.strikeRecommendation?.intraday || {};
   const premium = rec.premium ?? null;
 
-  // ── FIX 2: SL = 15% of premium (not 30%) ──
+  // SL = 15% loss → premium drops to 85% of entry
   const slPrice = typeof premium === 'number'
-                  ? parseFloat((premium * 0.85).toFixed(2))   // exit when premium drops to 85% of entry
+                  ? parseFloat((premium * 0.85).toFixed(2))
                   : null;
   const slPrem  = slPrice !== null
                   ? `₹${slPrice} (15% loss on ₹${premium})`
                   : 'N/A';
 
-  // ── FIX 3: Target = 20% profit. Trail SL at ₹1000 MTM ──
-  // Nifty lot size = 25 units
-  // ₹1000 MTM on 1 lot = ₹40 per unit gain
-  const LOT_SIZE         = 25;
-  const TRAIL_MTM_TARGET = 1000;
-  const TARGET_PCT       = 0.20;
+  // ── Target & Trail calculations ──
+  const LOT_SIZE   = 65;      // Nifty lot size = 65 units
+  const TRAIL_MTM  = 1000;    // Trail SL when MTM profit ≥ ₹1000
+  const TARGET_PCT = 0.20;    // Target = 20% profit
+  const ATM_DELTA  = 0.5;     // ATM delta approximation
 
+  // Premium levels
   const targetPrice = typeof premium === 'number'
                       ? parseFloat((premium * (1 + TARGET_PCT)).toFixed(2))
                       : null;
+
+  // ₹1000 MTM ÷ 65 units = ₹15.38 per unit needed to trail
   const trailTriggerPrice = typeof premium === 'number'
-                      ? parseFloat((premium + (TRAIL_MTM_TARGET / LOT_SIZE)).toFixed(2))
+                      ? parseFloat((premium + (TRAIL_MTM / LOT_SIZE)).toFixed(2))
                       : null;
 
-  const targetText = targetPrice !== null
-    ? `₹${targetPrice} (20% profit on ₹${premium})`
-    : 'N/A';
+  // Spot price levels using ATM delta (0.5)
+  // Spot move needed = Premium move ÷ 0.5 = Premium move × 2
+  // For PE → spot goes DOWN. For CE → spot goes UP.
+  const direction = optType === 'PE' ? -1 : +1;
 
-  const trailText = trailTriggerPrice !== null
-    ? `Trail SL → move to cost when premium hits ₹${trailTriggerPrice} (₹1000 MTM on 1 lot)`
-    : '';
+  const trailPremiumMove  = typeof premium === 'number' ? (TRAIL_MTM / LOT_SIZE)       : null;
+  const targetPremiumMove = typeof premium === 'number' ? (premium * TARGET_PCT)        : null;
+
+  const trailSpotMove  = trailPremiumMove  !== null ? Math.round(trailPremiumMove  / ATM_DELTA) : null;
+  const targetSpotMove = targetPremiumMove !== null ? Math.round(targetPremiumMove / ATM_DELTA) : null;
+
+  const trailSpotPrice  = trailSpotMove  !== null
+                          ? (atmStrike + (direction * trailSpotMove)).toLocaleString('en-IN')
+                          : null;
+  const targetSpotPrice = targetSpotMove !== null
+                          ? (atmStrike + (direction * targetSpotMove)).toLocaleString('en-IN')
+                          : null;
 
   // Rule breakdown
   const r   = signal.ruleResults || [];
@@ -134,9 +146,13 @@ Premium    : ${typeof premium === 'number' ? `₹${premium}` : 'N/A'}
 Stop Loss  : ${slPrem}
             Exit if premium falls to ₹${slPrice ?? 'N/A'}
 ━━━━━━━━━━━━━━━━━━━━━━━
-Target     : ${targetText}
-            ${trailText}
-            Exit fully when 20% target hits
+Target     : ₹${targetPrice ?? 'N/A'} (20% profit on ₹${premium})
+            📍 Spot target : ${targetSpotPrice ?? 'N/A'} (${targetSpotMove ?? '?'} pts move)
+─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─
+Trail SL   : When premium hits ₹${trailTriggerPrice ?? 'N/A'} (₹1,000 MTM / 65 lot)
+            📍 Spot trail  : ${trailSpotPrice ?? 'N/A'} (${trailSpotMove ?? '?'} pts move)
+            → Move SL to entry ₹${premium} at that point
+            → Exit fully at 20% target
 ━━━━━━━━━━━━━━━━━━━━━━━
 📊 Rule Breakdown:
 PCR        : ${fmt(r[0]?.score)}  (${r[0]?.value ?? ''})
@@ -194,9 +210,9 @@ async function main() {
   console.log('✅ Telegram alert sent!');
 
   // 5. Save to journal
-  const rec     = signal.strikeRecommendation?.intraday || {};
+  const rec       = signal.strikeRecommendation?.intraday || {};
   const atmStrike = getATMStrike(spotPrice);
-  const entries = readJournal();
+  const entries   = readJournal();
   entries.push({
     timestamp  : new Date(Date.now() + (5.5 * 60 * 60 * 1000)).toISOString(),
     score      : signal.totalScore,
