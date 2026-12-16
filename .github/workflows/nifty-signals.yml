@@ -1,12 +1,13 @@
 name: Ravikiran BOT - Nifty Signal Engine
 
 on:
-  workflow_dispatch:         # Manual trigger button (for testing)
+  workflow_dispatch:
 
 jobs:
   signal:
     runs-on: ubuntu-latest
     timeout-minutes: 370
+
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -23,11 +24,11 @@ jobs:
 
       - name: Check market hours and run signal
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          UPSTOX_API_KEY: ${{ secrets.UPSTOX_API_KEY }}
-          UPSTOX_API_SECRET: ${{ secrets.UPSTOX_API_SECRET }}
-          UPSTOX_ACCESS_TOKEN: ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          TELEGRAM_BOT_TOKEN:   ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_API_KEY:       ${{ secrets.UPSTOX_API_KEY }}
+          UPSTOX_API_SECRET:    ${{ secrets.UPSTOX_API_SECRET }}
+          UPSTOX_ACCESS_TOKEN:  ${{ secrets.UPSTOX_ACCESS_TOKEN }}
         run: |
           cd server
           node runner.js
