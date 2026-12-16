@@ -128,10 +128,9 @@ class UpstoxService {
       const data = await apiGet(
         '/v3/market-quote/ltp?instrument_key=NSE_INDEX%7CNifty%2050'
       );
-      // ── DEBUG ── remove after confirming key name ──
-      console.log('DEBUG spot raw:', JSON.stringify(data));
-      // ───────────────────────────────────────────────
-      const spot = data?.['NSE_INDEX|Nifty 50']?.last_price || 0;
+      // FIX 1: Upstox returns key with COLON ":" not PIPE "|"
+      const spot = data?.['NSE_INDEX:Nifty 50']?.last_price || 0;
+      console.log(`✅ Spot price fetched: ₹${spot}`);
       this.cache.set('spot', spot);
       return spot;
     } catch (err) {
@@ -164,17 +163,17 @@ class UpstoxService {
       const data = await apiGet(
         '/v3/market-quote/quotes?instrument_key=NSE_INDEX%7CIndia%20VIX'
       );
-      // ── DEBUG ── remove after confirming key name ──
-      console.log('DEBUG vix raw:', JSON.stringify(data));
-      // ───────────────────────────────────────────────
-      const v = data?.['NSE_INDEX|India VIX'];
+      // FIX 2: Upstox returns key with COLON ":" not PIPE "|"
+      const v = data?.['NSE_INDEX:India VIX'];
       if (!v) return null;
       const vix = {
         last          : v.last_price || 0,
-        percentChange : v.ohlc?.close
-          ? ((v.last_price - v.ohlc.close) / v.ohlc.close) * 100
+        // FIX 3: Use net_change instead of ohlc.close (prev_close_price is null)
+        percentChange : v.net_change && v.last_price
+          ? (v.net_change / (v.last_price - v.net_change)) * 100
           : 0,
       };
+      console.log(`✅ VIX fetched: ${vix.last} (${vix.percentChange.toFixed(2)}%)`);
       this.cache.set('vix', vix);
       return vix;
     } catch (err) {
