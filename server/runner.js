@@ -1,8 +1,7 @@
 // server/runner.js
 // Ravikiran BOT — Main Entry Point
-// Single job — loops every 60s — sends max 3 alerts per trade
+// Single job — loops every 60s — sends max 4 alerts per trade
 'use strict';
-
 const upstoxService                 = require('./upstoxService');
 const signalEngine                  = require('./services/signalEngine');
 const { readJournal, writeJournal } = require('./services/journalStore');
@@ -197,7 +196,7 @@ MTM Profit     : ₹${profit} (${LOT_SIZE} lot)
 
 // ─── Build SL alert ───────────────────────────────────────────────────────────
 function buildSLMessage(active, currentPremium, spotPrice) {
-  const loss = ((active.entryPremium - currentPremium) * LOT_SIZE).toFixed(0);
+  const loss   = ((active.entryPremium - currentPremium) * LOT_SIZE).toFixed(0);
   const slType = active.trailHit ? 'TRAIL SL' : 'STOP LOSS';
   return `🔴 <b>Ravikiran BOT — ${slType} HIT! EXIT NOW</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
@@ -212,6 +211,21 @@ MTM Loss       : ₹${loss} (${LOT_SIZE} lot)
 ━━━━━━━━━━━━━━━━━━━━━━━
 📌 EXIT TRADE NOW
 ⏰ Time    : ${getISTTimeStr()} IST`;
+}
+
+// ─── Build MARKET CLOSE EXIT alert ───────────────────────────────────────────
+function buildMarketCloseMessage(active) {
+  const liveMTM = 'Unknown (market closing)';
+  return `🔔 <b>Ravikiran BOT — MARKET CLOSING EXIT</b>
+━━━━━━━━━━━━━━━━━━━━━━━
+Strike     : ${active.atmStrike} ${active.direction} (ATM)
+Entry      : ₹${active.entryPremium}
+Entry Time : ${active.entryTime} IST
+━━━━━━━━━━━━━━━━━━━━━━━
+⏰ 3:15 PM IST — EXIT TRADE NOW!
+━━━━━━━━━━━━━━━━━━━━━━━
+📌 Rule: Never carry intraday options overnight
+📌 Manual Execution Only`;
 }
 
 // ─── Save to journal ──────────────────────────────────────────────────────────
@@ -246,7 +260,6 @@ async function main() {
   // ── Main loop ──
   while (isMarketOpen()) {
     console.log('\n─────────────────────────────────');
-
     try {
       const [spotPrice, optionChain, vixRaw] = await Promise.all([
         upstoxService.getSpotPrice(),
@@ -269,28 +282,26 @@ async function main() {
         if (livePremium === null) {
           console.log('⚠️  Could not fetch live premium — skipping this tick.');
         } else {
-
           // Check TARGET hit
           if (livePremium >= activeSignal.targetPrice) {
             console.log(`🟢 TARGET HIT! Premium ₹${livePremium} ≥ ₹${activeSignal.targetPrice}`);
             await sendTelegram(buildTargetMessage(activeSignal, livePremium, spotPrice));
             saveToJournal({ event: 'TARGET', ...activeSignal, exitPremium: livePremium, spotPrice });
-            activeSignal = null;  // Reset — look for next signal
+            activeSignal = null;
 
           // Check SL hit
           } else if (livePremium <= activeSignal.slPrice) {
             console.log(`🔴 SL HIT! Premium ₹${livePremium} ≤ ₹${activeSignal.slPrice}`);
             await sendTelegram(buildSLMessage(activeSignal, livePremium, spotPrice));
             saveToJournal({ event: 'SL_HIT', ...activeSignal, exitPremium: livePremium, spotPrice });
-            activeSignal = null;  // Reset — look for next signal
+            activeSignal = null;
 
           // Check TRAIL trigger (only once)
           } else if (!activeSignal.trailHit && livePremium >= activeSignal.trailPrice) {
             console.log(`🟡 TRAIL HIT! Premium ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
             await sendTelegram(buildTrailMessage(activeSignal, livePremium, spotPrice));
-            // Move SL to entry — no loss possible now
-            activeSignal.slPrice   = activeSignal.entryPremium;
-            activeSignal.trailHit  = true;
+            activeSignal.slPrice  = activeSignal.entryPremium;  // Move SL to entry
+            activeSignal.trailHit = true;
             saveToJournal({ event: 'TRAIL', ...activeSignal, currentPremium: livePremium, spotPrice });
 
           } else {
@@ -307,7 +318,6 @@ async function main() {
         if (absScore < 3) {
           console.log(`📭 Score ${signal.totalScore} below ±3 — watching...`);
         } else {
-          // New signal! Get entry premium from ATM strike
           const optType      = signal.totalScore > 0 ? 'CE' : 'PE';
           const entryPremium = getLivePremium(optionChain, atmStrike, optType)
                                ?? signal.strikeRecommendation?.intraday?.premium
@@ -316,11 +326,10 @@ async function main() {
           if (!entryPremium) {
             console.log('⚠️  Could not get entry premium — skipping.');
           } else {
-            const slPrice    = parseFloat((entryPremium * (1 - SL_PCT)).toFixed(2));
-            const trailPrice = parseFloat((entryPremium + TRAIL_MTM / LOT_SIZE).toFixed(2));
-            const targetPrice= parseFloat((entryPremium * (1 + TARGET_PCT)).toFixed(2));
+            const slPrice     = parseFloat((entryPremium * (1 - SL_PCT)).toFixed(2));
+            const trailPrice  = parseFloat((entryPremium + TRAIL_MTM / LOT_SIZE).toFixed(2));
+            const targetPrice = parseFloat((entryPremium * (1 + TARGET_PCT)).toFixed(2));
 
-            // Set active signal state
             activeSignal = {
               direction    : optType,
               atmStrike,
@@ -349,7 +358,16 @@ async function main() {
     await sleep(60000);
   }
 
+  // ── Market Close — send exit alert if trade still open ──────────────────────
   console.log('🏁 Market closed — Ravikiran BOT shutting down.');
+  if (activeSignal) {
+    console.log('⏰ 3:15 PM — Active trade still open. Sending MARKET CLOSE EXIT alert...');
+    await sendTelegram(buildMarketCloseMessage(activeSignal));
+    saveToJournal({ event: 'MARKET_CLOSE_EXIT', ...activeSignal, spotPrice: null });
+    console.log('✅ Market close exit alert sent.');
+    activeSignal = null;
+  }
+
   process.exit(0);
 }
 
