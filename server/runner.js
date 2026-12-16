@@ -3,12 +3,17 @@
 // Runs every minute via GitHub Actions
 'use strict';
 
-const upstoxService             = require('./upstoxService');
-const signalEngine              = require('./services/signalEngine');
+const upstoxService                 = require('./upstoxService');
+const signalEngine                  = require('./services/signalEngine');
 const { readJournal, writeJournal } = require('./services/journalStore');
-const https                     = require('https');
+const https                         = require('https');
 
-// ─── Telegram Sender ────────────────────────────────────────────────────────
+// ─── Round spot to nearest 50 → TRUE ATM strike ─────────────────────────────
+function getATMStrike(spot) {
+  return Math.round(spot / 50) * 50;
+}
+
+// ─── Telegram Sender ─────────────────────────────────────────────────────────
 function sendTelegram(message) {
   return new Promise((resolve, reject) => {
     const token   = process.env.TELEGRAM_BOT_TOKEN;
@@ -37,9 +42,9 @@ function sendTelegram(message) {
   });
 }
 
-// ─── Market Hours Check (IST = UTC+5:30) ───────────────────────────────────
+// ─── Market Hours Check (IST = UTC+5:30) ─────────────────────────────────────
 function isMarketOpen() {
-  const now = new Date();
+  const now  = new Date();
   const ist  = new Date(now.getTime() + (5.5 * 60 * 60 * 1000));
   const day  = ist.getUTCDay();
   const hour = ist.getUTCHours();
@@ -51,7 +56,7 @@ function isMarketOpen() {
   return true;
 }
 
-// ─── Build Telegram Message ─────────────────────────────────────────────────
+// ─── Build Telegram Message ───────────────────────────────────────────────────
 function buildMessage(signal) {
   const nowIST  = new Date(Date.now() + (5.5 * 60 * 60 * 1000));
   const timeStr = nowIST.toLocaleTimeString('en-IN', {
@@ -60,27 +65,60 @@ function buildMessage(signal) {
     hour12  : true,
     timeZone: 'Asia/Kolkata',
   });
+
   const score     = signal.totalScore;
   const scoreSign = score > 0 ? `+${score}` : `${score}`;
   const stars     = signal.confidence === 'HIGH' ? '⭐⭐' : '⭐';
-  const rec       = signal.strikeRecommendation?.intraday || {};
-  const strike    = rec.strike    ?? 'N/A';
-  const optType   = rec.optionType ?? (score > 0 ? 'CE' : 'PE');
-  const premium   = rec.premium   ?? null;
-  const slPrem    = typeof premium === 'number'
-                    ? `₹${(premium * 0.70).toFixed(2)} (30% of ₹${premium})`
-                    : 'N/A';
-  const rm         = signal.riskManagement || {};
-  const slText     = rm.stopLoss ?? 'N/A';
-  const targetText = rm.target   ?? 'N/A';
+
+  // ── FIX 1: TRUE ATM = spot rounded to nearest 50 ──
+  const spot    = signal.spotPrice || 0;
+  const atmStrike = getATMStrike(spot);
+  const optType   = score > 0 ? 'CE' : 'PE';
+
+  // Get premium from signalEngine rec (still useful for price)
+  const rec     = signal.strikeRecommendation?.intraday || {};
+  const premium = rec.premium ?? null;
+
+  // ── FIX 2: SL = 15% of premium (not 30%) ──
+  const slPrice = typeof premium === 'number'
+                  ? parseFloat((premium * 0.85).toFixed(2))   // exit when premium drops to 85% of entry
+                  : null;
+  const slPrem  = slPrice !== null
+                  ? `₹${slPrice} (15% loss on ₹${premium})`
+                  : 'N/A';
+
+  // ── FIX 3: Target = 20% profit. Trail SL at ₹1000 MTM ──
+  // Nifty lot size = 25 units
+  // ₹1000 MTM on 1 lot = ₹40 per unit gain
+  const LOT_SIZE         = 25;
+  const TRAIL_MTM_TARGET = 1000;
+  const TARGET_PCT       = 0.20;
+
+  const targetPrice = typeof premium === 'number'
+                      ? parseFloat((premium * (1 + TARGET_PCT)).toFixed(2))
+                      : null;
+  const trailTriggerPrice = typeof premium === 'number'
+                      ? parseFloat((premium + (TRAIL_MTM_TARGET / LOT_SIZE)).toFixed(2))
+                      : null;
+
+  const targetText = targetPrice !== null
+    ? `₹${targetPrice} (20% profit on ₹${premium})`
+    : 'N/A';
+
+  const trailText = trailTriggerPrice !== null
+    ? `Trail SL → move to cost when premium hits ₹${trailTriggerPrice} (₹1000 MTM on 1 lot)`
+    : '';
+
+  // Rule breakdown
   const r   = signal.ruleResults || [];
   const fmt = (val) => {
     if (val === undefined || val === null) return 'N/A';
     return val > 0 ? `+${val}` : `${val}`;
   };
+
   const vixVal  = signal.marketSnapshot?.vix?.value ?? 'N/A';
-  const spotStr = signal.spotPrice
-                  ? `₹${Number(signal.spotPrice).toLocaleString('en-IN')}`
+  const spotStr = spot
+                  ? `₹${Number(spot).toLocaleString('en-IN')}`
                   : 'N/A';
 
   return `🎯 <b>Ravikiran BOT</b>
@@ -90,12 +128,15 @@ Confidence : ${signal.confidence} ${stars}
 Score      : ${scoreSign} / 10
 ━━━━━━━━━━━━━━━━━━━━━━━
 Spot Price : ${spotStr}
-Strike     : ${strike} ${optType} (ATM)
+Strike     : ${atmStrike} ${optType} (ATM)
 Premium    : ${typeof premium === 'number' ? `₹${premium}` : 'N/A'}
 ━━━━━━━━━━━━━━━━━━━━━━━
 Stop Loss  : ${slPrem}
-            ${slText}
+            Exit if premium falls to ₹${slPrice ?? 'N/A'}
+━━━━━━━━━━━━━━━━━━━━━━━
 Target     : ${targetText}
+            ${trailText}
+            Exit fully when 20% target hits
 ━━━━━━━━━━━━━━━━━━━━━━━
 📊 Rule Breakdown:
 PCR        : ${fmt(r[0]?.score)}  (${r[0]?.value ?? ''})
@@ -111,7 +152,7 @@ Vol-OI     : ${fmt(r[6]?.score)}  (${r[6]?.value ?? ''})
 📌 Manual Execution Only`;
 }
 
-// ─── MAIN ───────────────────────────────────────────────────────────────────
+// ─── MAIN ────────────────────────────────────────────────────────────────────
 async function main() {
   console.log('🤖 Ravikiran BOT — runner started');
 
@@ -133,7 +174,7 @@ async function main() {
     ? { last: vixRaw, percentChange: 0 }
     : (vixRaw || null);
 
-  console.log(`📈 Spot: ₹${spotPrice} | VIX: ${vixData?.last ?? 'N/A'}`);
+  console.log(`📈 Spot: ₹${spotPrice} | ATM: ${getATMStrike(spotPrice)} | VIX: ${vixData?.last ?? 'N/A'}`);
 
   // 2. Run signal engine
   const signal = signalEngine.generateSignal(optionChain, vixData, 'Nifty 50');
@@ -154,17 +195,18 @@ async function main() {
 
   // 5. Save to journal
   const rec     = signal.strikeRecommendation?.intraday || {};
+  const atmStrike = getATMStrike(spotPrice);
   const entries = readJournal();
   entries.push({
     timestamp  : new Date(Date.now() + (5.5 * 60 * 60 * 1000)).toISOString(),
     score      : signal.totalScore,
     signal     : signal.signal,
     confidence : signal.confidence,
-    strike     : rec.strike      ?? null,
-    type       : rec.optionType  ?? null,
-    premium    : rec.premium     ?? null,
+    atmStrike,
+    type       : score > 0 ? 'CE' : 'PE',
+    premium    : rec.premium   ?? null,
     spotPrice,
-    vix        : vixData?.last   ?? null,
+    vix        : vixData?.last ?? null,
   });
   writeJournal(entries);
   console.log('📒 Signal saved to journal.');
