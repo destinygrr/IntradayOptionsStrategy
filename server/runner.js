@@ -203,7 +203,7 @@ async function main() {
     signal     : signal.signal,
     confidence : signal.confidence,
     atmStrike,
-    type       : score > 0 ? 'CE' : 'PE',
+    type       : signal.totalScore > 0 ? 'CE' : 'PE',
     premium    : rec.premium   ?? null,
     spotPrice,
     vix        : vixData?.last ?? null,
