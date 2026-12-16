@@ -8,14 +8,11 @@
  * - Spot Price (LTP)  : v3
  * - India VIX         : v3/market-quote/quotes
  */
-
 const https = require('https');
-
 const BASE_URL = 'api.upstox.com';
-const TTL_MS   = 60_000;   // 60 s — matches our run cadence
-const TIMEOUT  = 15_000;   // 15 s request timeout
+const TTL_MS   = 60_000;
+const TIMEOUT  = 15_000;
 
-// ─── in-memory cache ──────────────────────────────────────────────────────────
 class MemoryCache {
   constructor (ttl = TTL_MS) { this.ttl = ttl; this.store = new Map(); }
   get (key) {
@@ -27,12 +24,10 @@ class MemoryCache {
   set (key, data) { this.store.set(key, { data, ts: Date.now() }); }
 }
 
-// ─── raw HTTPS helper ─────────────────────────────────────────────────────────
 function apiGet (path) {
   return new Promise((resolve, reject) => {
     const token = process.env.UPSTOX_ACCESS_TOKEN;
     if (!token) return reject(new Error('UPSTOX_ACCESS_TOKEN env var is not set'));
-
     const options = {
       hostname : BASE_URL,
       path,
@@ -42,7 +37,6 @@ function apiGet (path) {
         Accept        : 'application/json',
       },
     };
-
     const req = https.request(options, res => {
       let raw = '';
       res.on('data', c => (raw += c));
@@ -58,7 +52,6 @@ function apiGet (path) {
         }
       });
     });
-
     req.setTimeout(TIMEOUT, () => {
       req.destroy();
       reject(new Error(`Request timed out: ${path}`));
@@ -68,7 +61,6 @@ function apiGet (path) {
   });
 }
 
-// ─── get nearest weekly expiry (v2 endpoint) ─────────────────────────────────
 async function getNearestExpiry () {
   try {
     const data = await apiGet(
@@ -83,14 +75,12 @@ async function getNearestExpiry () {
   } catch (err) {
     console.error('getNearestExpiry failed — using calculated Thursday:', err.message);
   }
-  // fallback: nearest Thursday
   const d    = new Date();
   const diff = (4 - d.getDay() + 7) % 7 || 7;
   d.setDate(d.getDate() + diff);
   return d.toISOString().split('T')[0];
 }
 
-// ─── transform Upstox chain → shape signalEngine.js expects ──────────────────
 function toNSEShape (upstoxRows, spot, expiry) {
   const rows = (upstoxRows || [])
     .map(item => {
@@ -98,7 +88,6 @@ function toNSEShape (upstoxRows, spot, expiry) {
         strikePrice : item.strike_price,
         expiryDate  : item.expiry,
       };
-
       const mapLeg = leg => {
         if (!leg?.market_data) return undefined;
         const md  = leg.market_data;
@@ -112,7 +101,6 @@ function toNSEShape (upstoxRows, spot, expiry) {
           lastPrice            : md.ltp    || 0,
         };
       };
-
       const ce = mapLeg(item.call_options);
       const pe = mapLeg(item.put_options);
       if (ce) row.CE = ce;
@@ -120,7 +108,6 @@ function toNSEShape (upstoxRows, spot, expiry) {
       return row;
     })
     .sort((a, b) => a.strikePrice - b.strikePrice);
-
   return {
     records  : {
       underlyingValue : spot,
@@ -131,14 +118,9 @@ function toNSEShape (upstoxRows, spot, expiry) {
   };
 }
 
-// ─── main service ─────────────────────────────────────────────────────────────
 class UpstoxService {
   constructor () { this.cache = new MemoryCache(); }
 
-  /**
-   * Nifty 50 live spot price
-   * Uses v3/market-quote/ltp
-   */
   async getSpotPrice () {
     const hit = this.cache.get('spot');
     if (hit) return hit;
@@ -146,6 +128,9 @@ class UpstoxService {
       const data = await apiGet(
         '/v3/market-quote/ltp?instrument_key=NSE_INDEX%7CNifty%2050'
       );
+      // ── DEBUG ── remove after confirming key name ──
+      console.log('DEBUG spot raw:', JSON.stringify(data));
+      // ───────────────────────────────────────────────
       const spot = data?.['NSE_INDEX|Nifty 50']?.last_price || 0;
       this.cache.set('spot', spot);
       return spot;
@@ -155,23 +140,15 @@ class UpstoxService {
     }
   }
 
-  /**
-   * Drop-in replacement for nseService.getOptionChain()
-   * Uses v2/option/chain (no v3 exists for option chain)
-   * Returns exact shape signalEngine.js expects
-   */
   async getOptionChain (symbol = 'NIFTY') {
     const key = `oc_${symbol}`;
     const hit = this.cache.get(key);
     if (hit) return hit;
-
     const [spot, expiry] = await Promise.all([
       this.getSpotPrice(),
       getNearestExpiry(),
     ]);
-
     console.log(`📡 Upstox option chain | ${symbol} | expiry: ${expiry} | spot: ${spot}`);
-
     const raw  = await apiGet(
       `/v2/option/chain?instrument_key=NSE_INDEX%7CNifty%2050&expiry_date=${expiry}`
     );
@@ -180,11 +157,6 @@ class UpstoxService {
     return data;
   }
 
-  /**
-   * India VIX
-   * Uses v3/market-quote/quotes
-   * Returns { last, percentChange } — same shape analyzeVIX() expects
-   */
   async getVIX () {
     const hit = this.cache.get('vix');
     if (hit) return hit;
@@ -192,6 +164,9 @@ class UpstoxService {
       const data = await apiGet(
         '/v3/market-quote/quotes?instrument_key=NSE_INDEX%7CIndia%20VIX'
       );
+      // ── DEBUG ── remove after confirming key name ──
+      console.log('DEBUG vix raw:', JSON.stringify(data));
+      // ───────────────────────────────────────────────
       const v = data?.['NSE_INDEX|India VIX'];
       if (!v) return null;
       const vix = {
@@ -208,5 +183,4 @@ class UpstoxService {
     }
   }
 }
-
 module.exports = new UpstoxService();
