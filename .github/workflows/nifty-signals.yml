@@ -1,14 +1,12 @@
 name: Ravikiran BOT - Nifty Signal Engine
 
 on:
-  schedule:
-    - cron: '* * * * 1-5'  # Every minute, Monday to Friday
   workflow_dispatch:         # Manual trigger button (for testing)
 
 jobs:
   signal:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 370
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
