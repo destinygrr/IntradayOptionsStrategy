@@ -9,10 +9,10 @@ const https                         = require('https');
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const LOT_SIZE   = 65;
-const TRAIL_MTM  = 1000;
+const TRAIL_MTM  = 1150;
 const TARGET_PCT = 0.20;
 const SL_PCT     = 0.15;
-const ATM_DELTA  = 0.5;
+// NOTE: ATM_DELTA removed — delta is now fetched LIVE from Upstox option chain
 
 // ─── Active trade state (in-memory) ──────────────────────────────────────────
 let activeSignal = null;
@@ -21,6 +21,8 @@ let activeSignal = null;
 //   direction    : 'CE' | 'PE'
 //   atmStrike    : number
 //   entryPremium : number
+//   entrySpot    : number    ← live spot price at entry
+//   entryDelta   : number    ← live delta at entry from Upstox option chain
 //   slPrice      : number
 //   trailPrice   : number
 //   targetPrice  : number
@@ -66,6 +68,33 @@ function getLivePremium(optionChain, strike, type) {
   return row[type]?.lastPrice ?? null;
 }
 
+// ─── Get live delta for a specific strike+type from option chain ──────────────
+// PE delta is negative in raw form — we use Math.abs() for point calculations
+function getLiveDelta(optionChain, strike, type) {
+  const rows = optionChain?.filtered?.data || [];
+  const row  = rows.find(r => r.strikePrice === strike);
+  if (!row) return null;
+  const raw = row[type]?.delta ?? null;
+  if (raw === null || raw === 0) return null;
+  return Math.abs(raw);
+}
+
+// ─── Get Support/Resistance from HIGHEST CHANGE IN OI (intraday dynamic) ─────
+// Highest Change in CE OI strike = fresh intraday Resistance
+// Highest Change in PE OI strike = fresh intraday Support
+function getSupportResistance(optionChain) {
+  const rows = optionChain?.filtered?.data || [];
+  let maxCEChg = -Infinity, resistanceStrike = null;
+  let maxPEChg = -Infinity, supportStrike    = null;
+  for (const row of rows) {
+    const ceChg = row.CE?.changeinOpenInterest ?? 0;
+    const peChg = row.PE?.changeinOpenInterest ?? 0;
+    if (ceChg > maxCEChg) { maxCEChg = ceChg; resistanceStrike = row.strikePrice; }
+    if (peChg > maxPEChg) { maxPEChg = peChg; supportStrike    = row.strikePrice; }
+  }
+  return { supportStrike, resistanceStrike };
+}
+
 // ─── Telegram sender ──────────────────────────────────────────────────────────
 function sendTelegram(message) {
   return new Promise((resolve, reject) => {
@@ -96,28 +125,52 @@ function sendTelegram(message) {
 }
 
 // ─── Build ENTRY alert ────────────────────────────────────────────────────────
-function buildEntryMessage(signal, atmStrike, optType, premium) {
+// FIX 1: Uses live entryDelta (not hardcoded 0.5)
+// FIX 2: Uses entrySpot as base (not atmStrike)
+// FIX 3: Spot levels labeled ≈ Approx (delta is an approximation)
+// FIX 4: S/R from highest Change in OI (intraday dynamic)
+// FIX 5: Shows 1 Lot Cost next to entry premium
+function buildEntryMessage(signal, active, optionChain) {
+  const {
+    atmStrike,
+    direction    : optType,
+    entryPremium : premium,
+    entrySpot    : spot,
+    entryDelta   : delta,
+  } = active;
+
   const score     = signal.totalScore;
   const scoreSign = score > 0 ? `+${score}` : `${score}`;
   const stars     = signal.confidence === 'HIGH' ? '⭐⭐' : '⭐';
-  const spot      = signal.spotPrice || 0;
 
-  const slPrice       = parseFloat((premium * (1 - SL_PCT)).toFixed(2));
-  const slDrop        = parseFloat((premium - slPrice).toFixed(2));
-  const slSpotMove    = Math.round(slDrop / ATM_DELTA);
-  const slDirection   = optType === 'PE' ? +1 : -1;
-  const slSpotPrice   = (atmStrike + slDirection * slSpotMove).toLocaleString('en-IN');
+  // 1 Lot Cost
+  const lotCost = Math.round(premium * LOT_SIZE).toLocaleString('en-IN');
 
-  const targetPrice   = parseFloat((premium * (1 + TARGET_PCT)).toFixed(2));
-  const targetMove    = parseFloat((premium * TARGET_PCT).toFixed(2));
-  const targetSpotMv  = Math.round(targetMove / ATM_DELTA);
-  const tgtDirection  = optType === 'PE' ? -1 : +1;
-  const targetSpot    = (atmStrike + tgtDirection * targetSpotMv).toLocaleString('en-IN');
+  // Direction multiplier
+  // CE: target ABOVE spot, SL BELOW spot
+  // PE: target BELOW spot, SL ABOVE spot
+  const dir = optType === 'CE' ? 1 : -1;
 
-  const trailPrice    = parseFloat((premium + TRAIL_MTM / LOT_SIZE).toFixed(2));
-  const trailMove     = TRAIL_MTM / LOT_SIZE;
-  const trailSpotMv   = Math.round(trailMove / ATM_DELTA);
-  const trailSpot     = (atmStrike + tgtDirection * trailSpotMv).toLocaleString('en-IN');
+  // SL levels
+  const slPrice   = parseFloat((premium * (1 - SL_PCT)).toFixed(2));
+  const slDrop    = parseFloat((premium * SL_PCT).toFixed(2));
+  const slPts     = delta > 0 ? Math.round(slDrop / delta) : 0;
+  const slSpot    = Math.round(spot - dir * slPts);
+
+  // Target levels
+  const targetPrice = parseFloat((premium * (1 + TARGET_PCT)).toFixed(2));
+  const tgtGain     = parseFloat((premium * TARGET_PCT).toFixed(2));
+  const tgtPts      = delta > 0 ? Math.round(tgtGain / delta) : 0;
+  const tgtSpot     = Math.round(spot + dir * tgtPts);
+
+  // Trail levels
+  const trailPrice  = parseFloat((premium + TRAIL_MTM / LOT_SIZE).toFixed(2));
+  const trailGain   = parseFloat((TRAIL_MTM / LOT_SIZE).toFixed(2));
+  const trailPts    = delta > 0 ? Math.round(trailGain / delta) : 0;
+  const trailSpot   = Math.round(spot + dir * trailPts);
+
+  // S/R from highest Change in OI (intraday dynamic — not total OI)
+  const { supportStrike, resistanceStrike } = getSupportResistance(optionChain);
 
   const r   = signal.ruleResults || [];
   const fmt = v => v == null ? 'N/A' : (v > 0 ? `+${v}` : `${v}`);
@@ -131,26 +184,27 @@ Score      : ${scoreSign} / 10
 ━━━━━━━━━━━━━━━━━━━━━━━
 Spot Price : ₹${Number(spot).toLocaleString('en-IN')}
 Strike     : ${atmStrike} ${optType} (ATM)
-Premium    : ₹${premium}
+Premium    : ₹${premium}  │  1 Lot Cost: ₹${lotCost}
+Delta      : ${delta.toFixed(3)} (live from Upstox)
 ━━━━━━━━━━━━━━━━━━━━━━━
 Stop Loss  : ₹${slPrice} (15% loss on ₹${premium})
-            📍 Spot SL    : ${slSpotPrice} (${slSpotMove} pts)
-            Exit if premium ₹${slPrice} OR spot hits ${slSpotPrice}
+            📍 ≈ Approx Spot SL    : ${slSpot.toLocaleString('en-IN')} (${slPts} pts)
+            Exit if premium ₹${slPrice} OR spot ≈ ${slSpot.toLocaleString('en-IN')}
 ━━━━━━━━━━━━━━━━━━━━━━━
 Target     : ₹${targetPrice} (20% profit on ₹${premium})
-            📍 Spot target : ${targetSpot} (${targetSpotMv} pts)
+            📍 ≈ Approx Spot Target : ${tgtSpot.toLocaleString('en-IN')} (${tgtPts} pts)
 ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─
-Trail SL   : When premium hits ₹${trailPrice} (₹1,000 MTM / 65 lot)
-            📍 Spot trail  : ${trailSpot} (${trailSpotMv} pts)
+Trail SL   : When premium hits ₹${trailPrice} (₹1,150 MTM / 65 lot)
+            📍 ≈ Approx Spot Trail  : ${trailSpot.toLocaleString('en-IN')} (${trailPts} pts)
             → Move SL to entry ₹${premium} at that point
             → Exit fully at 20% target
 ━━━━━━━━━━━━━━━━━━━━━━━
 📊 Rule Breakdown:
 PCR        : ${fmt(r[0]?.score)}  (${r[0]?.value ?? ''})
 Max Pain   : ${fmt(r[1]?.score)}  (${r[1]?.value ?? ''})
-OI S/R     : ${fmt(r[2]?.score)}  (${r[2]?.value ?? ''})
+OI S/R     : ${fmt(r[2]?.score)}  (Support: ${supportStrike ?? 'N/A'} | Resistance: ${resistanceStrike ?? 'N/A'}) [Change OI]
 Change OI  : ${fmt(r[3]?.score)}  (${r[3]?.value ?? ''})
-IV Skew    : ${fmt(r[4]?.score)}  (${r[4]?.value ?? ''})
+IV Skew    : ${fmt(r[4]?.score)}  (ATM IV: ${r[4]?.value ?? ''}%)
 VIX        : ${fmt(r[5]?.score)}  (VIX: ${vix})
 Vol-OI     : ${fmt(r[6]?.score)}  (${r[6]?.value ?? ''})
 ━━━━━━━━━━━━━━━━━━━━━━━
@@ -160,7 +214,7 @@ Vol-OI     : ${fmt(r[6]?.score)}  (${r[6]?.value ?? ''})
 }
 
 // ─── Build TRAIL alert ────────────────────────────────────────────────────────
-function buildTrailMessage(active, currentPremium, spotPrice) {
+function buildTrailMessage(active, currentPremium) {
   return `🟡 <b>Ravikiran BOT — TRAIL SL ACTIVATED</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
 Strike     : ${active.atmStrike} ${active.direction} (ATM)
@@ -178,7 +232,7 @@ Target still    : ₹${active.targetPrice} (20%)
 }
 
 // ─── Build TARGET alert ───────────────────────────────────────────────────────
-function buildTargetMessage(active, currentPremium, spotPrice) {
+function buildTargetMessage(active, currentPremium) {
   const profit = ((currentPremium - active.entryPremium) * LOT_SIZE).toFixed(0);
   return `🟢 <b>Ravikiran BOT — TARGET HIT! EXIT NOW</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
@@ -195,7 +249,7 @@ MTM Profit     : ₹${profit} (${LOT_SIZE} lot)
 }
 
 // ─── Build SL alert ───────────────────────────────────────────────────────────
-function buildSLMessage(active, currentPremium, spotPrice) {
+function buildSLMessage(active, currentPremium) {
   const loss   = ((active.entryPremium - currentPremium) * LOT_SIZE).toFixed(0);
   const slType = active.trailHit ? 'TRAIL SL' : 'STOP LOSS';
   return `🔴 <b>Ravikiran BOT — ${slType} HIT! EXIT NOW</b>
@@ -215,7 +269,6 @@ MTM Loss       : ₹${loss} (${LOT_SIZE} lot)
 
 // ─── Build MARKET CLOSE EXIT alert ───────────────────────────────────────────
 function buildMarketCloseMessage(active) {
-  const liveMTM = 'Unknown (market closing)';
   return `🔔 <b>Ravikiran BOT — MARKET CLOSING EXIT</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
 Strike     : ${active.atmStrike} ${active.direction} (ATM)
@@ -243,7 +296,7 @@ function saveToJournal(data) {
 async function main() {
   console.log('🤖 Ravikiran BOT — loop started');
 
-  // Wait for market to open
+  // ── Wait for market to open ──
   while (!isMarketOpen()) {
     const ist  = getISTDate();
     if (ist.getDay() === 0 || ist.getDay() === 6) {
@@ -257,8 +310,17 @@ async function main() {
     await sleep(30000);
   }
 
-  // ── Main loop ──
-  while (isMarketOpen()) {
+  // ── Main trading loop ──
+  // FIX: while(true) with explicit break at TWO places
+  // This ensures 3:15 PM exit alert fires IMMEDIATELY without waiting for sleep
+  while (true) {
+
+    // ── CHECK 1: Market close at TOP of loop ──
+    if (!isMarketOpen()) {
+      console.log('🏁 Market closed — breaking loop (top check).');
+      break;
+    }
+
     console.log('\n─────────────────────────────────');
     try {
       const [spotPrice, optionChain, vixRaw] = await Promise.all([
@@ -277,35 +339,35 @@ async function main() {
       // ── CASE 1: Active trade exists → monitor it ──
       if (activeSignal) {
         const livePremium = getLivePremium(optionChain, activeSignal.atmStrike, activeSignal.direction);
-        console.log(`👁️  Monitoring active trade: ${activeSignal.atmStrike} ${activeSignal.direction} | Live premium: ₹${livePremium} | SL: ₹${activeSignal.slPrice} | Target: ₹${activeSignal.targetPrice}`);
+        console.log(`👁️  Monitoring: ${activeSignal.atmStrike} ${activeSignal.direction} | Live: ₹${livePremium} | SL: ₹${activeSignal.slPrice} | Target: ₹${activeSignal.targetPrice}`);
 
         if (livePremium === null) {
           console.log('⚠️  Could not fetch live premium — skipping this tick.');
         } else {
           // Check TARGET hit
           if (livePremium >= activeSignal.targetPrice) {
-            console.log(`🟢 TARGET HIT! Premium ₹${livePremium} ≥ ₹${activeSignal.targetPrice}`);
-            await sendTelegram(buildTargetMessage(activeSignal, livePremium, spotPrice));
+            console.log(`🟢 TARGET HIT! ₹${livePremium} ≥ ₹${activeSignal.targetPrice}`);
+            await sendTelegram(buildTargetMessage(activeSignal, livePremium));
             saveToJournal({ event: 'TARGET', ...activeSignal, exitPremium: livePremium, spotPrice });
             activeSignal = null;
 
           // Check SL hit
           } else if (livePremium <= activeSignal.slPrice) {
-            console.log(`🔴 SL HIT! Premium ₹${livePremium} ≤ ₹${activeSignal.slPrice}`);
-            await sendTelegram(buildSLMessage(activeSignal, livePremium, spotPrice));
+            console.log(`🔴 SL HIT! ₹${livePremium} ≤ ₹${activeSignal.slPrice}`);
+            await sendTelegram(buildSLMessage(activeSignal, livePremium));
             saveToJournal({ event: 'SL_HIT', ...activeSignal, exitPremium: livePremium, spotPrice });
             activeSignal = null;
 
           // Check TRAIL trigger (only once)
           } else if (!activeSignal.trailHit && livePremium >= activeSignal.trailPrice) {
-            console.log(`🟡 TRAIL HIT! Premium ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
-            await sendTelegram(buildTrailMessage(activeSignal, livePremium, spotPrice));
-            activeSignal.slPrice  = activeSignal.entryPremium;  // Move SL to entry
+            console.log(`🟡 TRAIL HIT! ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
+            await sendTelegram(buildTrailMessage(activeSignal, livePremium));
+            activeSignal.slPrice  = activeSignal.entryPremium; // Move SL to entry
             activeSignal.trailHit = true;
             saveToJournal({ event: 'TRAIL', ...activeSignal, currentPremium: livePremium, spotPrice });
 
           } else {
-            console.log(`📊 Trade active — no trigger yet. Premium: ₹${livePremium}`);
+            console.log(`📊 Trade active — no trigger. Premium: ₹${livePremium}`);
           }
         }
 
@@ -323,6 +385,11 @@ async function main() {
                                ?? signal.strikeRecommendation?.intraday?.premium
                                ?? null;
 
+          // Fetch live delta — fallback to 0.5 only if Upstox returns nothing
+          const rawDelta     = getLiveDelta(optionChain, atmStrike, optType);
+          const entryDelta   = rawDelta ?? 0.5;
+          console.log(`   Delta: ${entryDelta}${rawDelta ? ' (live)' : ' (fallback 0.5)'}`);
+
           if (!entryPremium) {
             console.log('⚠️  Could not get entry premium — skipping.');
           } else {
@@ -334,6 +401,8 @@ async function main() {
               direction    : optType,
               atmStrike,
               entryPremium,
+              entrySpot    : spotPrice,   // ← live spot at entry
+              entryDelta,                 // ← live delta at entry
               slPrice,
               trailPrice,
               targetPrice,
@@ -341,17 +410,30 @@ async function main() {
               entryTime    : getISTTimeStr(),
             };
 
-            console.log(`📨 NEW SIGNAL! Sending entry alert...`);
-            console.log(`   Entry: ₹${entryPremium} | SL: ₹${slPrice} | Trail: ₹${trailPrice} | Target: ₹${targetPrice}`);
-            await sendTelegram(buildEntryMessage(signal, atmStrike, optType, entryPremium));
-            saveToJournal({ event: 'ENTRY', score: signal.totalScore, signal: signal.signal, confidence: signal.confidence, ...activeSignal, spotPrice, vix: vixData?.last });
+            console.log(`📨 NEW SIGNAL! Entry: ₹${entryPremium} | Delta: ${entryDelta} | SL: ₹${slPrice} | Trail: ₹${trailPrice} | Target: ₹${targetPrice}`);
+            await sendTelegram(buildEntryMessage(signal, activeSignal, optionChain));
+            saveToJournal({
+              event      : 'ENTRY',
+              score      : signal.totalScore,
+              signal     : signal.signal,
+              confidence : signal.confidence,
+              ...activeSignal,
+              spotPrice,
+              vix        : vixData?.last,
+            });
             console.log('✅ Entry alert sent!');
           }
         }
       }
-
     } catch (err) {
       console.error('❌ Loop error:', err.message);
+    }
+
+    // ── CHECK 2: Market close BEFORE sleeping ──
+    // This prevents sleeping 60s after market closes
+    if (!isMarketOpen()) {
+      console.log('🏁 Market closed — breaking loop (pre-sleep check).');
+      break;
     }
 
     console.log('⏳ Next check in 60 seconds...');
@@ -361,11 +443,13 @@ async function main() {
   // ── Market Close — send exit alert if trade still open ──────────────────────
   console.log('🏁 Market closed — Ravikiran BOT shutting down.');
   if (activeSignal) {
-    console.log('⏰ 3:15 PM — Active trade still open. Sending MARKET CLOSE EXIT alert...');
+    console.log('⏰ 3:15 PM — Active trade open. Sending MARKET CLOSE EXIT alert...');
     await sendTelegram(buildMarketCloseMessage(activeSignal));
     saveToJournal({ event: 'MARKET_CLOSE_EXIT', ...activeSignal, spotPrice: null });
     console.log('✅ Market close exit alert sent.');
     activeSignal = null;
+  } else {
+    console.log('✅ No active trade at market close — no alert needed.');
   }
 
   process.exit(0);
