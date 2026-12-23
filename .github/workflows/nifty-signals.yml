@@ -2,6 +2,23 @@ name: Ravikiran BOT - Nifty Signal Engine
 
 on:
   workflow_dispatch:
+    inputs:
+      block_repeat_signal:
+        description: 'Block repeated identical signal? (YES = no duplicate entries on same strike/type)'
+        required: true
+        default: 'YES'
+        type: choice
+        options:
+          - 'YES'
+          - 'NO'
+      allow_reentry:
+        description: 'Allow re-entry after trade closes? (YES = new signal needed after exit)'
+        required: true
+        default: 'NO'
+        type: choice
+        options:
+          - 'YES'
+          - 'NO'
 
 jobs:
   signal:
@@ -12,23 +29,69 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      # ── Node.js setup (Ravikiran BOT — existing) ──────────────────
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '20'
 
-      - name: Install dependencies
+      - name: Install Node dependencies
         run: |
           cd server
           npm install
 
-      - name: Check market hours and run signal
-        env:
-          TELEGRAM_BOT_TOKEN:   ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
-          UPSTOX_API_KEY:       ${{ secrets.UPSTOX_API_KEY }}
-          UPSTOX_API_SECRET:    ${{ secrets.UPSTOX_API_SECRET }}
-          UPSTOX_ACCESS_TOKEN:  ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+      # ── Python setup (Paper Trading BOT — new) ────────────────────
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
         run: |
-          cd server
-          node runner.js
+          pip install -r python/requirements.txt
+
+      # ── Create data directory for signal JSON handoff ─────────────
+      - name: Create python/data directory
+        run: |
+          mkdir -p python/data
+
+      # ── Run both bots simultaneously ──────────────────────────────
+      # Node runner.js runs in background (&)
+      # Python run_paper.py runs in foreground
+      # Both share python/data/latest_signal.json for signal handoff
+      # GitHub Actions job ends when Python process exits at 3:15 PM
+      - name: Run Ravikiran BOT + Paper Trading BOT
+        env:
+          # ── Ravikiran BOT (Node) ──
+          TELEGRAM_BOT_TOKEN:          ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID:            ${{ secrets.TELEGRAM_CHAT_ID }}
+          UPSTOX_API_KEY:              ${{ secrets.UPSTOX_API_KEY }}
+          UPSTOX_API_SECRET:           ${{ secrets.UPSTOX_API_SECRET }}
+          UPSTOX_ACCESS_TOKEN:         ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+          # ── Paper Trading BOT (Python) ──
+          PAPER_TELEGRAM_BOT_TOKEN:    ${{ secrets.PAPER_TELEGRAM_BOT_TOKEN }}
+          PAPER_TELEGRAM_CHAT_ID:      ${{ secrets.PAPER_TELEGRAM_CHAT_ID }}
+          UPSTOX_ANALYTICS_TOKEN:      ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+          # ── Workflow toggle inputs ──
+          BLOCK_REPEAT_SIGNAL:         ${{ github.event.inputs.block_repeat_signal }}
+          ALLOW_REENTRY:               ${{ github.event.inputs.allow_reentry }}
+          # ── Paper trading settings ──
+          TRADING_MODE:                PAPER
+          LIVE_TRADING_ENABLED:        "false"
+          LOTS:                        "1"
+          MAX_TRADES_PER_DAY:          "3"
+          MAX_DAILY_LOSS:              "3000"
+        run: |
+          # Start Ravikiran BOT (Node) in background
+          cd server && node runner.js &
+          NODE_PID=$!
+          echo "✅ Ravikiran BOT started (PID: $NODE_PID)"
+
+          # Start Paper Trading BOT (Python) in foreground
+          cd $GITHUB_WORKSPACE
+          python python/run_paper.py
+
+          # When Python exits at 3:15 PM, also stop Node
+          echo "🛑 Python session ended — stopping Node BOT..."
+          kill $NODE_PID 2>/dev/null || true
+          echo "✅ Both bots stopped cleanly."
