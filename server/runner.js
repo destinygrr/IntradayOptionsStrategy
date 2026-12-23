@@ -2,33 +2,22 @@
 // Ravikiran BOT — Main Entry Point
 // Single job — loops every 60s — sends max 4 alerts per trade
 'use strict';
+
 const upstoxService                 = require('./upstoxService');
 const signalEngine                  = require('./services/signalEngine');
 const { readJournal, writeJournal } = require('./services/journalStore');
 const https                         = require('https');
+const fs                            = require('fs');
+const path                          = require('path');
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const LOT_SIZE   = 65;
 const TRAIL_MTM  = 1150;
 const TARGET_PCT = 0.20;
 const SL_PCT     = 0.15;
-// NOTE: ATM_DELTA removed — delta is now fetched LIVE from Upstox option chain
 
 // ─── Active trade state (in-memory) ──────────────────────────────────────────
 let activeSignal = null;
-// activeSignal shape:
-// {
-//   direction    : 'CE' | 'PE'
-//   atmStrike    : number
-//   entryPremium : number
-//   entrySpot    : number    ← live spot price at entry
-//   entryDelta   : number    ← live delta at entry from Upstox option chain
-//   slPrice      : number
-//   trailPrice   : number
-//   targetPrice  : number
-//   trailHit     : boolean
-//   entryTime    : string
-// }
 
 // ─── Sleep ────────────────────────────────────────────────────────────────────
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -60,7 +49,7 @@ function isMarketOpen() {
   return true;
 }
 
-// ─── Get live premium for a specific strike+type from option chain ────────────
+// ─── Get live premium for a specific strike+type from option chain ─────────────
 function getLivePremium(optionChain, strike, type) {
   const rows = optionChain?.filtered?.data || [];
   const row  = rows.find(r => r.strikePrice === strike);
@@ -68,8 +57,7 @@ function getLivePremium(optionChain, strike, type) {
   return row[type]?.lastPrice ?? null;
 }
 
-// ─── Get live delta for a specific strike+type from option chain ──────────────
-// PE delta is negative in raw form — we use Math.abs() for point calculations
+// ─── Get live delta for a specific strike+type from option chain ───────────────
 function getLiveDelta(optionChain, strike, type) {
   const rows = optionChain?.filtered?.data || [];
   const row  = rows.find(r => r.strikePrice === strike);
@@ -79,9 +67,7 @@ function getLiveDelta(optionChain, strike, type) {
   return Math.abs(raw);
 }
 
-// ─── Get Support/Resistance from HIGHEST CHANGE IN OI (intraday dynamic) ─────
-// Highest Change in CE OI strike = fresh intraday Resistance
-// Highest Change in PE OI strike = fresh intraday Support
+// ─── Get Support/Resistance from HIGHEST CHANGE IN OI ────────────────────────
 function getSupportResistance(optionChain) {
   const rows = optionChain?.filtered?.data || [];
   let maxCEChg = -Infinity, resistanceStrike = null;
@@ -93,6 +79,62 @@ function getSupportResistance(optionChain) {
     if (peChg > maxPEChg) { maxPEChg = peChg; supportStrike    = row.strikePrice; }
   }
   return { supportStrike, resistanceStrike };
+}
+
+// ─── Write signal JSON for Python paper engine ────────────────────────────────
+// Called ONCE when a new entry signal fires.
+// Python engine.py reads this file on every loop tick.
+function writeSignalJSON(signal, active, optionChain) {
+  try {
+    const dataDir = path.join(__dirname, '..', 'python', 'data');
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    const { supportStrike, resistanceStrike } = getSupportResistance(optionChain);
+    const payload = {
+      signal_id        : `${active.atmStrike}_${active.direction}_${Date.now()}`,
+      written_at       : new Date().toISOString(),
+      direction        : active.direction,
+      atm_strike       : active.atmStrike,
+      entry_premium    : active.entryPremium,
+      entry_spot       : active.entrySpot,
+      entry_delta      : active.entryDelta,
+      sl_price         : active.slPrice,
+      trail_price      : active.trailPrice,
+      target_price     : active.targetPrice,
+      signal_name      : signal.signal,
+      confidence       : signal.confidence,
+      total_score      : signal.totalScore,
+      rule_results     : signal.ruleResults || [],
+      expiry           : signal.marketSnapshot?.expiry || null,
+      vix              : signal.marketSnapshot?.vix?.value || null,
+      support_strike   : supportStrike,
+      resistance_strike: resistanceStrike,
+    };
+    fs.writeFileSync(
+      path.join(dataDir, 'latest_signal.json'),
+      JSON.stringify(payload, null, 2)
+    );
+    console.log('📝 Signal written to python/data/latest_signal.json');
+  } catch (e) {
+    console.error('⚠️  Could not write signal JSON:', e.message);
+  }
+}
+
+// ─── Clear signal JSON when trade closes ──────────────────────────────────────
+// Python engine stops tracking position when file is removed.
+function clearSignalJSON() {
+  try {
+    const filePath = path.join(
+      __dirname, '..', 'python', 'data', 'latest_signal.json'
+    );
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+      console.log('🗑️  Signal JSON cleared (trade closed).');
+    }
+  } catch (e) {
+    console.error('⚠️  Could not clear signal JSON:', e.message);
+  }
 }
 
 // ─── Telegram sender ──────────────────────────────────────────────────────────
@@ -125,11 +167,6 @@ function sendTelegram(message) {
 }
 
 // ─── Build ENTRY alert ────────────────────────────────────────────────────────
-// FIX 1: Uses live entryDelta (not hardcoded 0.5)
-// FIX 2: Uses entrySpot as base (not atmStrike)
-// FIX 3: Spot levels labeled ≈ Approx (delta is an approximation)
-// FIX 4: S/R from highest Change in OI (intraday dynamic)
-// FIX 5: Shows 1 Lot Cost next to entry premium
 function buildEntryMessage(signal, active, optionChain) {
   const {
     atmStrike,
@@ -138,44 +175,27 @@ function buildEntryMessage(signal, active, optionChain) {
     entrySpot    : spot,
     entryDelta   : delta,
   } = active;
-
   const score     = signal.totalScore;
   const scoreSign = score > 0 ? `+${score}` : `${score}`;
   const stars     = signal.confidence === 'HIGH' ? '⭐⭐' : '⭐';
-
-  // 1 Lot Cost
-  const lotCost = Math.round(premium * LOT_SIZE).toLocaleString('en-IN');
-
-  // Direction multiplier
-  // CE: target ABOVE spot, SL BELOW spot
-  // PE: target BELOW spot, SL ABOVE spot
-  const dir = optType === 'CE' ? 1 : -1;
-
-  // SL levels
+  const lotCost   = Math.round(premium * LOT_SIZE).toLocaleString('en-IN');
+  const dir       = optType === 'CE' ? 1 : -1;
   const slPrice   = parseFloat((premium * (1 - SL_PCT)).toFixed(2));
   const slDrop    = parseFloat((premium * SL_PCT).toFixed(2));
   const slPts     = delta > 0 ? Math.round(slDrop / delta) : 0;
   const slSpot    = Math.round(spot - dir * slPts);
-
-  // Target levels
   const targetPrice = parseFloat((premium * (1 + TARGET_PCT)).toFixed(2));
   const tgtGain     = parseFloat((premium * TARGET_PCT).toFixed(2));
   const tgtPts      = delta > 0 ? Math.round(tgtGain / delta) : 0;
   const tgtSpot     = Math.round(spot + dir * tgtPts);
-
-  // Trail levels
   const trailPrice  = parseFloat((premium + TRAIL_MTM / LOT_SIZE).toFixed(2));
   const trailGain   = parseFloat((TRAIL_MTM / LOT_SIZE).toFixed(2));
   const trailPts    = delta > 0 ? Math.round(trailGain / delta) : 0;
   const trailSpot   = Math.round(spot + dir * trailPts);
-
-  // S/R from highest Change in OI (intraday dynamic — not total OI)
   const { supportStrike, resistanceStrike } = getSupportResistance(optionChain);
-
   const r   = signal.ruleResults || [];
   const fmt = v => v == null ? 'N/A' : (v > 0 ? `+${v}` : `${v}`);
   const vix = signal.marketSnapshot?.vix?.value ?? 'N/A';
-
   return `🎯 <b>Ravikiran BOT — ENTRY SIGNAL</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
 Signal     : <b>${signal.signal}</b>
@@ -296,7 +316,6 @@ function saveToJournal(data) {
 async function main() {
   console.log('🤖 Ravikiran BOT — loop started');
 
-  // ── Wait for market to open ──
   while (!isMarketOpen()) {
     const ist  = getISTDate();
     if (ist.getDay() === 0 || ist.getDay() === 6) {
@@ -310,11 +329,7 @@ async function main() {
     await sleep(30000);
   }
 
-  // ── Main trading loop ──
-  // FIX: while(true) with explicit break at TWO places
-  // This ensures 3:15 PM exit alert fires IMMEDIATELY without waiting for sleep
   while (true) {
-
     // ── CHECK 1: Market close at TOP of loop ──
     if (!isMarketOpen()) {
       console.log('🏁 Market closed — breaking loop (top check).');
@@ -338,33 +353,48 @@ async function main() {
 
       // ── CASE 1: Active trade exists → monitor it ──
       if (activeSignal) {
-        const livePremium = getLivePremium(optionChain, activeSignal.atmStrike, activeSignal.direction);
-        console.log(`👁️  Monitoring: ${activeSignal.atmStrike} ${activeSignal.direction} | Live: ₹${livePremium} | SL: ₹${activeSignal.slPrice} | Target: ₹${activeSignal.targetPrice}`);
+        const livePremium = getLivePremium(
+          optionChain, activeSignal.atmStrike, activeSignal.direction
+        );
+        console.log(
+          `👁️  Monitoring: ${activeSignal.atmStrike} ${activeSignal.direction}` +
+          ` | Live: ₹${livePremium} | SL: ₹${activeSignal.slPrice}` +
+          ` | Target: ₹${activeSignal.targetPrice}`
+        );
 
         if (livePremium === null) {
           console.log('⚠️  Could not fetch live premium — skipping this tick.');
         } else {
-          // Check TARGET hit
           if (livePremium >= activeSignal.targetPrice) {
             console.log(`🟢 TARGET HIT! ₹${livePremium} ≥ ₹${activeSignal.targetPrice}`);
             await sendTelegram(buildTargetMessage(activeSignal, livePremium));
-            saveToJournal({ event: 'TARGET', ...activeSignal, exitPremium: livePremium, spotPrice });
+            saveToJournal({
+              event: 'TARGET', ...activeSignal,
+              exitPremium: livePremium, spotPrice,
+            });
+            clearSignalJSON();   // ← Python engine stops tracking
             activeSignal = null;
 
-          // Check SL hit
           } else if (livePremium <= activeSignal.slPrice) {
             console.log(`🔴 SL HIT! ₹${livePremium} ≤ ₹${activeSignal.slPrice}`);
             await sendTelegram(buildSLMessage(activeSignal, livePremium));
-            saveToJournal({ event: 'SL_HIT', ...activeSignal, exitPremium: livePremium, spotPrice });
+            saveToJournal({
+              event: 'SL_HIT', ...activeSignal,
+              exitPremium: livePremium, spotPrice,
+            });
+            clearSignalJSON();   // ← Python engine stops tracking
             activeSignal = null;
 
-          // Check TRAIL trigger (only once)
           } else if (!activeSignal.trailHit && livePremium >= activeSignal.trailPrice) {
             console.log(`🟡 TRAIL HIT! ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
             await sendTelegram(buildTrailMessage(activeSignal, livePremium));
-            activeSignal.slPrice  = activeSignal.entryPremium; // Move SL to entry
+            activeSignal.slPrice  = activeSignal.entryPremium;
             activeSignal.trailHit = true;
-            saveToJournal({ event: 'TRAIL', ...activeSignal, currentPremium: livePremium, spotPrice });
+            saveToJournal({
+              event: 'TRAIL', ...activeSignal,
+              currentPremium: livePremium, spotPrice,
+            });
+            // Note: JSON file NOT cleared on trail — trade still open
 
           } else {
             console.log(`📊 Trade active — no trigger. Premium: ₹${livePremium}`);
@@ -384,25 +414,27 @@ async function main() {
           const entryPremium = getLivePremium(optionChain, atmStrike, optType)
                                ?? signal.strikeRecommendation?.intraday?.premium
                                ?? null;
-
-          // Fetch live delta — fallback to 0.5 only if Upstox returns nothing
           const rawDelta     = getLiveDelta(optionChain, atmStrike, optType);
           const entryDelta   = rawDelta ?? 0.5;
-          console.log(`   Delta: ${entryDelta}${rawDelta ? ' (live)' : ' (fallback 0.5)'}`);
+          console.log(
+            `   Delta: ${entryDelta}${rawDelta ? ' (live)' : ' (fallback 0.5)'}`
+          );
 
           if (!entryPremium) {
             console.log('⚠️  Could not get entry premium — skipping.');
           } else {
             const slPrice     = parseFloat((entryPremium * (1 - SL_PCT)).toFixed(2));
-            const trailPrice  = parseFloat((entryPremium + TRAIL_MTM / LOT_SIZE).toFixed(2));
+            const trailPrice  = parseFloat(
+              (entryPremium + TRAIL_MTM / LOT_SIZE).toFixed(2)
+            );
             const targetPrice = parseFloat((entryPremium * (1 + TARGET_PCT)).toFixed(2));
 
             activeSignal = {
               direction    : optType,
               atmStrike,
               entryPremium,
-              entrySpot    : spotPrice,   // ← live spot at entry
-              entryDelta,                 // ← live delta at entry
+              entrySpot    : spotPrice,
+              entryDelta,
               slPrice,
               trailPrice,
               targetPrice,
@@ -410,8 +442,16 @@ async function main() {
               entryTime    : getISTTimeStr(),
             };
 
-            console.log(`📨 NEW SIGNAL! Entry: ₹${entryPremium} | Delta: ${entryDelta} | SL: ₹${slPrice} | Trail: ₹${trailPrice} | Target: ₹${targetPrice}`);
+            console.log(
+              `📨 NEW SIGNAL! Entry: ₹${entryPremium} | Delta: ${entryDelta}` +
+              ` | SL: ₹${slPrice} | Trail: ₹${trailPrice} | Target: ₹${targetPrice}`
+            );
+
             await sendTelegram(buildEntryMessage(signal, activeSignal, optionChain));
+
+            // ← Write JSON for Python paper engine AFTER sending Node alert
+            writeSignalJSON(signal, activeSignal, optionChain);
+
             saveToJournal({
               event      : 'ENTRY',
               score      : signal.totalScore,
@@ -430,28 +470,28 @@ async function main() {
     }
 
     // ── CHECK 2: Market close BEFORE sleeping ──
-    // This prevents sleeping 60s after market closes
     if (!isMarketOpen()) {
       console.log('🏁 Market closed — breaking loop (pre-sleep check).');
       break;
     }
-
     console.log('⏳ Next check in 60 seconds...');
     await sleep(60000);
   }
 
-  // ── Market Close — send exit alert if trade still open ──────────────────────
+  // ── Market Close ─────────────────────────────────────────────────────────────
   console.log('🏁 Market closed — Ravikiran BOT shutting down.');
   if (activeSignal) {
     console.log('⏰ 3:15 PM — Active trade open. Sending MARKET CLOSE EXIT alert...');
     await sendTelegram(buildMarketCloseMessage(activeSignal));
-    saveToJournal({ event: 'MARKET_CLOSE_EXIT', ...activeSignal, spotPrice: null });
+    saveToJournal({
+      event: 'MARKET_CLOSE_EXIT', ...activeSignal, spotPrice: null,
+    });
+    clearSignalJSON();   // ← Python engine stops tracking
     console.log('✅ Market close exit alert sent.');
     activeSignal = null;
   } else {
     console.log('✅ No active trade at market close — no alert needed.');
   }
-
   process.exit(0);
 }
 
