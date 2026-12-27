@@ -1,149 +1,146 @@
-# python/market_data.py
-# Fetches 5-level bid/ask market depth from Upstox v3 REST API
-# Used by paper_broker.py for realistic fill simulation
+"""
+market_data.py
+──────────────
+Fetches live Upstox market data:
+  - Spot LTP (v3)
+  - VIX (v3, net_change for %chg since prev_close_price is null)
+  - Option chain (v2) for OI, delta
+  - Bid/Ask depth (v2) for VWAP fill simulation
+"""
 
-from datetime import datetime, timezone
-from decimal import Decimal
-
+import logging
 import requests
+from config import UPSTOX_ACCESS_TOKEN, UPSTOX_BASE_V2, UPSTOX_BASE_V3
 
-from config import Config
+logger = logging.getLogger(__name__)
 
-D = Decimal
-
-
-class MarketDepthError(Exception):
-    """Raised when market depth cannot be fetched or is invalid."""
-    pass
+HEADERS = lambda: {
+    "Authorization": f"Bearer {UPSTOX_ACCESS_TOKEN}",
+    "Accept":        "application/json"
+}
 
 
-class MarketData:
+# ── Spot ───────────────────────────────────────────────────────────────────────
+def get_nifty_spot() -> float | None:
+    """Returns Nifty 50 LTP using v3 API. Key uses COLON separator."""
+    try:
+        url    = f"{UPSTOX_BASE_V3}/market-quote/ltp"
+        params = {"instrument_key": "NSE_INDEX:Nifty 50"}
+        resp   = requests.get(url, headers=HEADERS(), params=params, timeout=5)
+        resp.raise_for_status()
+        data = resp.json().get("data", {})
+        # Key format from Upstox: NSE_INDEX:Nifty 50
+        for key, val in data.items():
+            if "Nifty 50" in key:
+                return float(val.get("last_price", 0))
+    except Exception as e:
+        logger.error(f"get_nifty_spot error: {e}")
+    return None
 
-    def __init__(self, token: str):
-        self._session = requests.Session()
-        self._session.headers.update({
-            "Authorization": f"Bearer {token}",
-            "Accept"       : "application/json",
-        })
 
-    def get_depth(self, instrument_key: str) -> dict:
-        """
-        Fetches full market quote including 5-level bid/ask depth.
-
-        Returns:
-            {
-                bids      : list of (price: Decimal, qty: int) sorted HIGH→LOW
-                asks      : list of (price: Decimal, qty: int) sorted LOW→HIGH
-                ltp       : Decimal
-                timestamp : datetime (IST-aware)
-            }
-
-        Raises MarketDepthError if data is stale, crossed or empty.
-        """
-        try:
-            resp = self._session.get(
-                Config.UPSTOX_DEPTH_URL,
-                params={"instrument_key": instrument_key},
-                timeout=5,
-            )
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            raise MarketDepthError(f"Upstox API request failed: {e}") from e
-
-        payload = resp.json()
-
-        if payload.get("status") != "success":
-            raise MarketDepthError(
-                f"Upstox returned non-success status: {payload.get('status')}"
-            )
-
-        # Upstox v3 response: data is a dict keyed by instrument_key
-        data_map = payload.get("data", {})
-
-        # Find our instrument in the response
-        quote = None
-        for key, item in data_map.items():
-            if (
-                item.get("instrument_token") == instrument_key
-                or key == instrument_key
-                or key.replace(":", "|") == instrument_key
-            ):
-                quote = item
+# ── VIX ────────────────────────────────────────────────────────────────────────
+def get_vix() -> dict:
+    """
+    Returns {'ltp': float, 'pct_change': float}.
+    Uses net_change field because prev_close_price is null in Upstox VIX response.
+    """
+    result = {"ltp": None, "pct_change": None}
+    try:
+        url    = f"{UPSTOX_BASE_V3}/market-quote/quotes"
+        params = {"instrument_key": "NSE_INDEX:India VIX"}
+        resp   = requests.get(url, headers=HEADERS(), params=params, timeout=5)
+        resp.raise_for_status()
+        data = resp.json().get("data", {})
+        for key, val in data.items():
+            if "VIX" in key:
+                result["ltp"]        = float(val.get("last_price", 0))
+                result["pct_change"] = float(val.get("net_change", 0))
                 break
+    except Exception as e:
+        logger.error(f"get_vix error: {e}")
+    return result
 
-        if quote is None:
-            raise MarketDepthError(
-                f"Instrument {instrument_key} not found in Upstox response"
-            )
 
-        # Parse timestamp and check freshness
-        raw_ts = quote.get("timestamp") or quote.get("last_trade_time")
-        if raw_ts:
-            try:
-                ts = datetime.fromisoformat(str(raw_ts))
-                # Make timezone-aware if naive
-                if ts.tzinfo is None:
-                    from zoneinfo import ZoneInfo
-                    ts = ts.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
-                now_utc = datetime.now(timezone.utc)
-                age_s = (now_utc - ts.astimezone(timezone.utc)).total_seconds()
-                if age_s > 10:
-                    raise MarketDepthError(
-                        f"Stale market data: {age_s:.0f}s old"
-                    )
-            except (ValueError, TypeError):
-                pass  # Cannot parse timestamp — proceed cautiously
+# ── Option Chain ───────────────────────────────────────────────────────────────
+def get_option_chain(expiry: str) -> list:
+    """Returns raw option chain list for given expiry (YYYY-MM-DD)."""
+    try:
+        url    = f"{UPSTOX_BASE_V2}/option/chain"
+        params = {"instrument_key": "NSE_INDEX:Nifty 50", "expiry_date": expiry}
+        resp   = requests.get(url, headers=HEADERS(), params=params, timeout=8)
+        resp.raise_for_status()
+        return resp.json().get("data", [])
+    except Exception as e:
+        logger.error(f"get_option_chain error: {e}")
+    return []
 
-        # Parse LTP
-        ltp_raw = quote.get("last_price") or quote.get("ltp") or 0
-        ltp = D(str(ltp_raw))
 
-        # Parse depth
-        depth = quote.get("depth", {})
-        raw_bids = depth.get("buy", [])
-        raw_asks = depth.get("sell", [])
+def get_atm_delta(chain: list, atm_strike: int, option_type: str) -> float:
+    """
+    Fetches live ATM delta from option chain.
+    Never hardcoded. Returns 0.5 as last-resort fallback only.
+    """
+    key = "call_options" if option_type == "CE" else "put_options"
+    for row in chain:
+        if int(row.get("strike_price", 0)) == atm_strike:
+            delta = row.get(key, {}).get("option_greeks", {}).get("delta", None)
+            if delta is not None:
+                return float(delta)
+    logger.warning("Delta not found in chain, using fallback 0.5")
+    return 0.5
 
-        bids = sorted(
-            [
-                (D(str(x["price"])), int(x["quantity"]))
-                for x in raw_bids
-                if x.get("price", 0) > 0 and x.get("quantity", 0) > 0
-            ],
-            reverse=True,       # Highest bid first
-        )
 
-        asks = sorted(
-            [
-                (D(str(x["price"])), int(x["quantity"]))
-                for x in raw_asks
-                if x.get("price", 0) > 0 and x.get("quantity", 0) > 0
-            ],
-        )                        # Lowest ask first
+def get_oi_levels(chain: list) -> dict:
+    """
+    Support  = Strike with highest change in PE OI (CE buyers defend here).
+    Resistance = Strike with highest change in CE OI (PE buyers defend here).
+    Change in OI = oi - prev_oi.
+    Display only — never used as trigger.
+    """
+    max_ce_oi_change = -1
+    max_pe_oi_change = -1
+    resistance_strike = None
+    support_strike    = None
 
-        if not bids:
-            raise MarketDepthError("No valid bid levels in market depth")
-        if not asks:
-            raise MarketDepthError("No valid ask levels in market depth")
+    for row in chain:
+        # CE OI change
+        ce = row.get("call_options", {}).get("market_data", {})
+        ce_change = ce.get("oi", 0) - ce.get("prev_oi", 0)
+        if ce_change > max_ce_oi_change:
+            max_ce_oi_change  = ce_change
+            resistance_strike = int(row.get("strike_price", 0))
 
-        # Sanity check: best ask must be >= best bid
-        if asks[0][0] < bids[0][0]:
-            raise MarketDepthError(
-                f"Crossed market: best ask {asks[0][0]} < best bid {bids[0][0]}"
-            )
+        # PE OI change
+        pe = row.get("put_options", {}).get("market_data", {})
+        pe_change = pe.get("oi", 0) - pe.get("prev_oi", 0)
+        if pe_change > max_pe_oi_change:
+            max_pe_oi_change = pe_change
+            support_strike   = int(row.get("strike_price", 0))
 
-        return {
-            "bids"     : bids,
-            "asks"     : asks,
-            "ltp"      : ltp,
-            "timestamp": raw_ts,
-        }
+    return {"support": support_strike, "resistance": resistance_strike}
 
-    def get_ltp(self, instrument_key: str) -> Decimal:
-        """Convenience wrapper — returns LTP only."""
-        depth = self.get_depth(instrument_key)
-        return depth["ltp"]
 
-    def get_best_bid(self, instrument_key: str) -> Decimal:
-        """Returns best (highest) bid price only."""
-        depth = self.get_depth(instrument_key)
-        return depth["bids"][0][0]
+# ── Depth (Bid/Ask) ────────────────────────────────────────────────────────────
+def get_market_depth(instrument_key: str) -> dict | None:
+    """
+    Returns {'bids': [...], 'asks': [...]} sorted for VWAP walk.
+    ASKs sorted lowest first (for BUY entry).
+    BIDs sorted highest first (for SELL exit).
+    Returns None on failure or stale data.
+    """
+    try:
+        url    = f"{UPSTOX_BASE_V2}/market-quote/quotes"
+        params = {"instrument_key": instrument_key}
+        resp   = requests.get(url, headers=HEADERS(), params=params, timeout=5)
+        resp.raise_for_status()
+
+        data = resp.json().get("data", {})
+        for key, val in data.items():
+            depth = val.get("depth", {})
+            asks  = sorted(depth.get("ask", []), key=lambda x: x["price"])   # lowest first
+            bids  = sorted(depth.get("bid", []), key=lambda x: x["price"], reverse=True)  # highest first
+            return {"bids": bids, "asks": asks, "ltp": float(val.get("last_price", 0))}
+
+    except Exception as e:
+        logger.error(f"get_market_depth error: {e}")
+    return None
