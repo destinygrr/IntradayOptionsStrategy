@@ -1,0 +1,82 @@
+name: Ravikiran Paper Trading BOT (Python Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      block_repeat_signal:
+        description: 'Block repeat signals within same day?'
+        required: true
+        default: 'YES'
+        type: choice
+        options:
+          - 'YES'
+          - 'NO'
+      allow_reentry:
+        description: 'Allow re-entry after Trade 1 SL (same signal)?'
+        required: true
+        default: 'NO'
+        type: choice
+        options:
+          - 'NO'
+          - 'YES'
+      trade2_extended_target:
+        description: 'Trade 2 Case B Target % (if recovery > 20% profit)'
+        required: true
+        default: '0.40'
+        type: choice
+        options:
+          - '0.25'
+          - '0.30'
+          - '0.35'
+          - '0.40'
+
+jobs:
+  paper-trade-only:
+    runs-on: ubuntu-latest
+    timeout-minutes: 370
+
+    env:
+      TELEGRAM_BOT_TOKEN:        ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID:          ${{ secrets.TELEGRAM_CHAT_ID }}
+      PAPER_TELEGRAM_BOT_TOKEN:  ${{ secrets.PAPER_TELEGRAM_BOT_TOKEN }}
+      PAPER_TELEGRAM_CHAT_ID:    ${{ secrets.PAPER_TELEGRAM_CHAT_ID }}
+      UPSTOX_API_KEY:            ${{ secrets.UPSTOX_API_KEY }}
+      UPSTOX_API_SECRET:         ${{ secrets.UPSTOX_API_SECRET }}
+      UPSTOX_ACCESS_TOKEN:       ${{ secrets.UPSTOX_ACCESS_TOKEN }}
+      UPSTOX_ANALYTICS_TOKEN:    ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+      SIGNAL_ONLY_MODE:          'true'
+      BLOCK_REPEAT_SIGNAL:       ${{ github.event.inputs.block_repeat_signal }}
+      ALLOW_REENTRY:             ${{ github.event.inputs.allow_reentry }}
+      TRADE2_EXTENDED_TARGET:    ${{ github.event.inputs.trade2_extended_target }}
+      LIVE_TRADING_ENABLED:      'false'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Node dependencies
+        working-directory: server
+        run: npm install
+
+      - name: Install Python dependencies
+        run: pip install -r python/requirements.txt
+
+      - name: Create data directory
+        run: mkdir -p python/data && touch python/data/.gitkeep
+
+      - name: Run Node Signal Bot — SILENT mode (no Telegram alerts)
+        working-directory: server
+        run: node runner.js &
+
+      - name: Run Python Paper Trading BOT — ALERTS ACTIVE
+        run: python python/run_paper.py
