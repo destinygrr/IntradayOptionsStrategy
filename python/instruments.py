@@ -1,83 +1,112 @@
-"""
-instruments.py
-──────────────
-Resolves Upstox instrument_key for a NIFTY options contract.
-Fetches lot size LIVE from Upstox contracts API.
-Lot size 65 is a fallback ONLY — never hardcoded for real logic.
-"""
+# python/instruments.py
+# Resolves Upstox instrument key for a given NIFTY strike + option type
+# Fetches actual lot size from Upstox contracts API (never hardcoded)
 
-import logging
+from datetime import datetime
+from decimal import Decimal
+
 import requests
-from config import UPSTOX_ACCESS_TOKEN, UPSTOX_BASE_V2, LOT_SIZE_FALLBACK
 
-logger = logging.getLogger(__name__)
+from config import Config
+
+D = Decimal
 
 
-def get_instrument_key(strike: int, option_type: str, expiry: str) -> str | None:
+def _normalize_expiry(value: str) -> str:
     """
-    Builds and validates instrument_key for given NIFTY option.
-    expiry format: YYYY-MM-DD
-    option_type: CE or PE
-    Returns instrument_key string or None on failure.
+    Accepts expiry in multiple formats and returns YYYY-MM-DD.
+    runner.js may send '29-Dec-2026' or '2026-12-29' etc.
     """
-    try:
-        url    = f"{UPSTOX_BASE_V2}/option/chain"
-        params = {
-            "instrument_key": "NSE_INDEX:Nifty 50",
-            "expiry_date":    expiry
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d-%m-%Y", "%b %d %Y"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError(f"Cannot parse expiry date: '{value}'")
+
+
+def resolve_instrument(
+    strike: int,
+    option_type: str,   # "CE" or "PE"
+    expiry: str,        # raw string from signal JSON
+    token: str,
+) -> dict:
+    """
+    Calls Upstox v2 option contracts API and returns instrument details.
+
+    Returns:
+        {
+            instrument_key : str    e.g. "NSE_FO|NIFTY2512925700CE"
+            trading_symbol : str    e.g. "NIFTY 25 DEC 25700 CE"
+            lot_size       : int    e.g. 75 (fetched live — not hardcoded)
+            quantity       : int    lot_size * Config.LOTS
+            expiry         : str    "YYYY-MM-DD"
+            tick_size      : Decimal
         }
-        headers = {
-            "Authorization": f"Bearer {UPSTOX_ACCESS_TOKEN}",
-            "Accept":        "application/json"
-        }
-        resp = requests.get(url, headers=headers, params=params, timeout=8)
-        resp.raise_for_status()
-
-        chain = resp.json().get("data", [])
-        for row in chain:
-            if int(row.get("strike_price", 0)) == int(strike):
-                key_field = "call_options" if option_type == "CE" else "put_options"
-                opt = row.get(key_field, {})
-                ikey = opt.get("instrument_key", "")
-                if ikey:
-                    logger.info(f"Resolved instrument_key: {ikey}")
-                    return ikey
-
-        logger.warning(f"Strike {strike}{option_type} not found in chain for expiry {expiry}.")
-        return None
-
-    except Exception as e:
-        logger.error(f"get_instrument_key error: {e}")
-        return None
-
-
-def get_lot_size(instrument_key: str) -> int:
     """
-    Fetches live lot size from Upstox contracts API.
-    Returns LOT_SIZE_FALLBACK (65) if fetch fails.
-    """
-    try:
-        url     = f"{UPSTOX_BASE_V2}/instruments/master"
-        headers = {
-            "Authorization": f"Bearer {UPSTOX_ACCESS_TOKEN}",
-            "Accept":        "application/json"
-        }
-        params = {"instrument_key": instrument_key}
-        resp   = requests.get(url, headers=headers, params=params, timeout=8)
-        resp.raise_for_status()
+    if option_type not in ("CE", "PE"):
+        raise ValueError(f"Invalid option type: {option_type}")
 
-        data = resp.json().get("data", [])
-        if data:
-            lot_size = int(data[0].get("lot_size", LOT_SIZE_FALLBACK))
-            logger.info(f"Live lot size fetched: {lot_size}")
-            return lot_size
+    expiry_iso = _normalize_expiry(expiry)
 
-    except Exception as e:
-        logger.error(f"get_lot_size error: {e}. Using fallback {LOT_SIZE_FALLBACK}.")
+    response = requests.get(
+        Config.UPSTOX_CONTRACT_URL,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept"       : "application/json",
+        },
+        params={
+            "instrument_key": Config.NIFTY_KEY,
+            "expiry_date"   : expiry_iso,
+        },
+        timeout=8,
+    )
+    response.raise_for_status()
 
-    return LOT_SIZE_FALLBACK
+    data = response.json()
+    if data.get("status") != "success":
+        raise RuntimeError(
+            f"Upstox contracts API returned status: {data.get('status')}"
+        )
 
+    contracts = data.get("data", [])
+    if not contracts:
+        raise RuntimeError(
+            f"No contracts found for NIFTY expiry {expiry_iso}"
+        )
 
-def get_atm_strike(spot: float) -> int:
-    """Rounds spot price to nearest 50 to get ATM strike."""
-    return int(round(spot / 50) * 50)
+    # Filter for exact match: strike + option_type
+    matches = [
+        c for c in contracts
+        if (
+            c.get("underlying_key") == Config.NIFTY_KEY
+            and c.get("segment") == "NSE_FO"
+            and c.get("expiry") == expiry_iso
+            and c.get("instrument_type") == option_type
+            and D(str(c.get("strike_price", 0))) == D(str(strike))
+        )
+    ]
+
+    if len(matches) == 0:
+        raise ValueError(
+            f"No contract found: NIFTY {expiry_iso} {strike} {option_type}"
+        )
+    if len(matches) > 1:
+        raise ValueError(
+            f"Multiple contracts matched: NIFTY {expiry_iso} {strike} {option_type}"
+        )
+
+    c        = matches[0]
+    lot_size = int(c["lot_size"])
+
+    if lot_size <= 0:
+        raise ValueError(f"Invalid lot size from Upstox: {lot_size}")
+
+    return {
+        "instrument_key": c["instrument_key"],
+        "trading_symbol": c["trading_symbol"],
+        "lot_size"      : lot_size,
+        "quantity"      : lot_size * Config.LOTS,
+        "expiry"        : expiry_iso,
+        "tick_size"     : D(str(c.get("tick_size", "0.05"))),
+    }
