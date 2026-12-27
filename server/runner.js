@@ -1,6 +1,10 @@
 // server/runner.js
 // Ravikiran BOT — Main Entry Point
 // Single job — loops every 60s — sends max 4 alerts per trade
+//
+// SIGNAL_ONLY_MODE=true → silences all Telegram alerts from this bot
+// but still runs signal engine and writes latest_signal.json
+// Used by paper-only.yml so Python paper bot is the only alerter
 'use strict';
 
 const upstoxService                 = require('./upstoxService');
@@ -12,9 +16,20 @@ const path                          = require('path');
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const LOT_SIZE   = 65;
-const TRAIL_MTM  = 1150;
+const TRAIL_MTM  = 1100;
 const TARGET_PCT = 0.20;
 const SL_PCT     = 0.15;
+
+// ─── SIGNAL_ONLY_MODE ─────────────────────────────────────────────────────────
+// When true: runs signal engine + writes JSON, but sends ZERO Telegram alerts.
+// Set via env var in paper-only.yml workflow.
+const SIGNAL_ONLY_MODE = (
+  process.env.SIGNAL_ONLY_MODE === 'true'
+);
+if (SIGNAL_ONLY_MODE) {
+  console.log('🔇 SIGNAL_ONLY_MODE=true — Telegram alerts SILENCED for this bot');
+  console.log('   Python Paper Trading BOT will send all alerts.');
+}
 
 // ─── Active trade state (in-memory) ──────────────────────────────────────────
 let activeSignal = null;
@@ -49,7 +64,7 @@ function isMarketOpen() {
   return true;
 }
 
-// ─── Get live premium for a specific strike+type from option chain ─────────────
+// ─── Get live premium ─────────────────────────────────────────────────────────
 function getLivePremium(optionChain, strike, type) {
   const rows = optionChain?.filtered?.data || [];
   const row  = rows.find(r => r.strikePrice === strike);
@@ -57,7 +72,7 @@ function getLivePremium(optionChain, strike, type) {
   return row[type]?.lastPrice ?? null;
 }
 
-// ─── Get live delta for a specific strike+type from option chain ───────────────
+// ─── Get live delta ───────────────────────────────────────────────────────────
 function getLiveDelta(optionChain, strike, type) {
   const rows = optionChain?.filtered?.data || [];
   const row  = rows.find(r => r.strikePrice === strike);
@@ -67,7 +82,7 @@ function getLiveDelta(optionChain, strike, type) {
   return Math.abs(raw);
 }
 
-// ─── Get Support/Resistance from HIGHEST CHANGE IN OI ────────────────────────
+// ─── Get Support/Resistance ───────────────────────────────────────────────────
 function getSupportResistance(optionChain) {
   const rows = optionChain?.filtered?.data || [];
   let maxCEChg = -Infinity, resistanceStrike = null;
@@ -82,8 +97,6 @@ function getSupportResistance(optionChain) {
 }
 
 // ─── Write signal JSON for Python paper engine ────────────────────────────────
-// Called ONCE when a new entry signal fires.
-// Python engine.py reads this file on every loop tick.
 function writeSignalJSON(signal, active, optionChain) {
   try {
     const dataDir = path.join(__dirname, '..', 'python', 'data');
@@ -121,8 +134,7 @@ function writeSignalJSON(signal, active, optionChain) {
   }
 }
 
-// ─── Clear signal JSON when trade closes ──────────────────────────────────────
-// Python engine stops tracking position when file is removed.
+// ─── Clear signal JSON ────────────────────────────────────────────────────────
 function clearSignalJSON() {
   try {
     const filePath = path.join(
@@ -130,7 +142,7 @@ function clearSignalJSON() {
     );
     if (fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
-      console.log('🗑️  Signal JSON cleared (trade closed).');
+      console.log('🗑️  Signal JSON cleared.');
     }
   } catch (e) {
     console.error('⚠️  Could not clear signal JSON:', e.message);
@@ -138,7 +150,14 @@ function clearSignalJSON() {
 }
 
 // ─── Telegram sender ──────────────────────────────────────────────────────────
+// Respects SIGNAL_ONLY_MODE — silently skips if true
 function sendTelegram(message) {
+  // ── SIGNAL_ONLY_MODE: skip all alerts ──
+  if (SIGNAL_ONLY_MODE) {
+    console.log('🔇 Telegram alert skipped (SIGNAL_ONLY_MODE)');
+    return Promise.resolve();
+  }
+
   return new Promise((resolve, reject) => {
     const token   = process.env.TELEGRAM_BOT_TOKEN;
     const chat_id = process.env.TELEGRAM_CHAT_ID;
@@ -209,15 +228,13 @@ Delta      : ${delta.toFixed(3)} (live from Upstox)
 ━━━━━━━━━━━━━━━━━━━━━━━
 Stop Loss  : ₹${slPrice} (15% loss on ₹${premium})
             📍 ≈ Approx Spot SL    : ${slSpot.toLocaleString('en-IN')} (${slPts} pts)
-            Exit if premium ₹${slPrice} OR spot ≈ ${slSpot.toLocaleString('en-IN')}
 ━━━━━━━━━━━━━━━━━━━━━━━
 Target     : ₹${targetPrice} (20% profit on ₹${premium})
             📍 ≈ Approx Spot Target : ${tgtSpot.toLocaleString('en-IN')} (${tgtPts} pts)
 ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─
-Trail SL   : When premium hits ₹${trailPrice} (₹1,150 MTM / 65 lot)
-            📍 ≈ Approx Spot Trail  : ${trailSpot.toLocaleString('en-IN')} (${trailPts} pts)
-            → Move SL to entry ₹${premium} at that point
-            → Exit fully at 20% target
+MTM Exit   : When premium hits ₹${trailPrice} (₹${TRAIL_MTM} MTM / ${LOT_SIZE} lot)
+            📍 ≈ Approx Spot MTM   : ${trailSpot.toLocaleString('en-IN')} (${trailPts} pts)
+            → EXIT FULLY at ₹1,100 MTM profit
 ━━━━━━━━━━━━━━━━━━━━━━━
 📊 Rule Breakdown:
 PCR        : ${fmt(r[0]?.score)}  (${r[0]?.value ?? ''})
@@ -235,17 +252,16 @@ Vol-OI     : ${fmt(r[6]?.score)}  (${r[6]?.value ?? ''})
 
 // ─── Build TRAIL alert ────────────────────────────────────────────────────────
 function buildTrailMessage(active, currentPremium) {
-  return `🟡 <b>Ravikiran BOT — TRAIL SL ACTIVATED</b>
+  const mtm = ((currentPremium - active.entryPremium) * LOT_SIZE).toFixed(0);
+  return `🟡 <b>Ravikiran BOT — MTM EXIT TRIGGERED</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
 Strike     : ${active.atmStrike} ${active.direction} (ATM)
 ━━━━━━━━━━━━━━━━━━━━━━━
 Entry Premium  : ₹${active.entryPremium}
 Current Premium: ₹${currentPremium}
-MTM Profit     : ₹${((currentPremium - active.entryPremium) * LOT_SIZE).toFixed(0)} (${LOT_SIZE} lot)
+MTM Profit     : ₹${mtm} (${LOT_SIZE} lot)
 ━━━━━━━━━━━━━━━━━━━━━━━
-✅ ACTION : Move SL to entry ₹${active.entryPremium}
-            (No loss possible now!)
-Target still    : ₹${active.targetPrice} (20%)
+✅ ₹1,100 MTM HIT — EXIT FULLY NOW
 ━━━━━━━━━━━━━━━━━━━━━━━
 ⏰ Time    : ${getISTTimeStr()} IST
 📌 Manual Execution Only`;
@@ -270,9 +286,8 @@ MTM Profit     : ₹${profit} (${LOT_SIZE} lot)
 
 // ─── Build SL alert ───────────────────────────────────────────────────────────
 function buildSLMessage(active, currentPremium) {
-  const loss   = ((active.entryPremium - currentPremium) * LOT_SIZE).toFixed(0);
-  const slType = active.trailHit ? 'TRAIL SL' : 'STOP LOSS';
-  return `🔴 <b>Ravikiran BOT — ${slType} HIT! EXIT NOW</b>
+  const loss = ((active.entryPremium - currentPremium) * LOT_SIZE).toFixed(0);
+  return `🔴 <b>Ravikiran BOT — STOP LOSS HIT! EXIT NOW</b>
 ━━━━━━━━━━━━━━━━━━━━━━━
 Strike     : ${active.atmStrike} ${active.direction} (ATM)
 ━━━━━━━━━━━━━━━━━━━━━━━
@@ -330,7 +345,6 @@ async function main() {
   }
 
   while (true) {
-    // ── CHECK 1: Market close at TOP of loop ──
     if (!isMarketOpen()) {
       console.log('🏁 Market closed — breaking loop (top check).');
       break;
@@ -351,7 +365,6 @@ async function main() {
       const atmStrike = getATMStrike(spotPrice);
       console.log(`📈 Spot: ₹${spotPrice} | ATM: ${atmStrike} | VIX: ${vixData?.last ?? 'N/A'}`);
 
-      // ── CASE 1: Active trade exists → monitor it ──
       if (activeSignal) {
         const livePremium = getLivePremium(
           optionChain, activeSignal.atmStrike, activeSignal.direction
@@ -359,56 +372,56 @@ async function main() {
         console.log(
           `👁️  Monitoring: ${activeSignal.atmStrike} ${activeSignal.direction}` +
           ` | Live: ₹${livePremium} | SL: ₹${activeSignal.slPrice}` +
-          ` | Target: ₹${activeSignal.targetPrice}`
+          ` | Target: ₹${activeSignal.targetPrice}` +
+          ` | MTM Exit: ₹${activeSignal.trailPrice}`
         );
 
         if (livePremium === null) {
-          console.log('⚠️  Could not fetch live premium — skipping this tick.');
+          console.log('⚠️  Could not fetch live premium — skipping.');
         } else {
           if (livePremium >= activeSignal.targetPrice) {
-            console.log(`🟢 TARGET HIT! ₹${livePremium} ≥ ₹${activeSignal.targetPrice}`);
+            console.log(`🟢 TARGET HIT!`);
             await sendTelegram(buildTargetMessage(activeSignal, livePremium));
             saveToJournal({
               event: 'TARGET', ...activeSignal,
               exitPremium: livePremium, spotPrice,
             });
-            clearSignalJSON();   // ← Python engine stops tracking
+            clearSignalJSON();
             activeSignal = null;
 
           } else if (livePremium <= activeSignal.slPrice) {
-            console.log(`🔴 SL HIT! ₹${livePremium} ≤ ₹${activeSignal.slPrice}`);
+            console.log(`🔴 SL HIT!`);
             await sendTelegram(buildSLMessage(activeSignal, livePremium));
             saveToJournal({
               event: 'SL_HIT', ...activeSignal,
               exitPremium: livePremium, spotPrice,
             });
-            clearSignalJSON();   // ← Python engine stops tracking
+            clearSignalJSON();
             activeSignal = null;
 
-          } else if (!activeSignal.trailHit && livePremium >= activeSignal.trailPrice) {
-            console.log(`🟡 TRAIL HIT! ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
+          } else if (livePremium >= activeSignal.trailPrice) {
+            // ₹1,100 MTM hit → EXIT signal to Ravikiran BOT users
+            console.log(`🟡 MTM EXIT! ₹${livePremium} ≥ ₹${activeSignal.trailPrice}`);
             await sendTelegram(buildTrailMessage(activeSignal, livePremium));
-            activeSignal.slPrice  = activeSignal.entryPremium;
-            activeSignal.trailHit = true;
             saveToJournal({
-              event: 'TRAIL', ...activeSignal,
-              currentPremium: livePremium, spotPrice,
+              event: 'MTM_EXIT', ...activeSignal,
+              exitPremium: livePremium, spotPrice,
             });
-            // Note: JSON file NOT cleared on trail — trade still open
+            clearSignalJSON();
+            activeSignal = null;
 
           } else {
-            console.log(`📊 Trade active — no trigger. Premium: ₹${livePremium}`);
+            console.log(`📊 Trade active. Premium: ₹${livePremium}`);
           }
         }
 
-      // ── CASE 2: No active trade → look for new signal ──
       } else {
         const signal   = signalEngine.generateSignal(optionChain, vixData, 'Nifty 50');
         const absScore = Math.abs(signal.totalScore);
         console.log(`🧠 Score: ${signal.totalScore} | Signal: ${signal.signal}`);
 
         if (absScore < 3) {
-          console.log(`📭 Score ${signal.totalScore} below ±3 — watching...`);
+          console.log(`📭 Score below ±3 — watching...`);
         } else {
           const optType      = signal.totalScore > 0 ? 'CE' : 'PE';
           const entryPremium = getLivePremium(optionChain, atmStrike, optType)
@@ -416,9 +429,6 @@ async function main() {
                                ?? null;
           const rawDelta     = getLiveDelta(optionChain, atmStrike, optType);
           const entryDelta   = rawDelta ?? 0.5;
-          console.log(
-            `   Delta: ${entryDelta}${rawDelta ? ' (live)' : ' (fallback 0.5)'}`
-          );
 
           if (!entryPremium) {
             console.log('⚠️  Could not get entry premium — skipping.');
@@ -442,16 +452,8 @@ async function main() {
               entryTime    : getISTTimeStr(),
             };
 
-            console.log(
-              `📨 NEW SIGNAL! Entry: ₹${entryPremium} | Delta: ${entryDelta}` +
-              ` | SL: ₹${slPrice} | Trail: ₹${trailPrice} | Target: ₹${targetPrice}`
-            );
-
             await sendTelegram(buildEntryMessage(signal, activeSignal, optionChain));
-
-            // ← Write JSON for Python paper engine AFTER sending Node alert
             writeSignalJSON(signal, activeSignal, optionChain);
-
             saveToJournal({
               event      : 'ENTRY',
               score      : signal.totalScore,
@@ -469,7 +471,6 @@ async function main() {
       console.error('❌ Loop error:', err.message);
     }
 
-    // ── CHECK 2: Market close BEFORE sleeping ──
     if (!isMarketOpen()) {
       console.log('🏁 Market closed — breaking loop (pre-sleep check).');
       break;
@@ -478,19 +479,14 @@ async function main() {
     await sleep(60000);
   }
 
-  // ── Market Close ─────────────────────────────────────────────────────────────
   console.log('🏁 Market closed — Ravikiran BOT shutting down.');
   if (activeSignal) {
-    console.log('⏰ 3:15 PM — Active trade open. Sending MARKET CLOSE EXIT alert...');
     await sendTelegram(buildMarketCloseMessage(activeSignal));
     saveToJournal({
       event: 'MARKET_CLOSE_EXIT', ...activeSignal, spotPrice: null,
     });
-    clearSignalJSON();   // ← Python engine stops tracking
-    console.log('✅ Market close exit alert sent.');
+    clearSignalJSON();
     activeSignal = null;
-  } else {
-    console.log('✅ No active trade at market close — no alert needed.');
   }
   process.exit(0);
 }
