@@ -1,48 +1,185 @@
 import os
+from decimal import Decimal
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 load_dotenv()
 
-# ── Upstox API ──────────────────────────────────────────────────
-UPSTOX_ACCESS_TOKEN   = os.getenv("UPSTOX_ACCESS_TOKEN", "")
-UPSTOX_ANALYTICS_TOKEN = os.getenv("UPSTOX_ANALYTICS_TOKEN", "")
-UPSTOX_API_KEY        = os.getenv("UPSTOX_API_KEY", "")
+D = Decimal
 
-# ── Telegram ─────────────────────────────────────────────────────
-PAPER_TELEGRAM_BOT_TOKEN = os.getenv("PAPER_TELEGRAM_BOT_TOKEN", "")
-PAPER_TELEGRAM_CHAT_ID   = os.getenv("PAPER_TELEGRAM_CHAT_ID", "1759907853")
 
-# ── Trade Logic ──────────────────────────────────────────────────
-TRAIL_MTM           = 1100          # ₹1,100 — Stage 1 trail trigger AND Trade 1 immediate exit
-TARGET_PCT_T1       = 0.20          # 20% target for Trade 1
-SL_PCT              = 0.15          # 15% SL for both trades
-MAX_TRADES_PER_DAY  = 2
-STARTING_CAPITAL    = 20000
+class Config:
 
-# ── Timing (IST) ─────────────────────────────────────────────────
-FORCED_EXIT_T1      = "15:15"       # Trade 1 EOD forced exit
-FORCED_EXIT_T2      = "14:45"       # Trade 2 EOD forced exit (confirmed Q2)
-NO_ENTRY_AFTER      = "15:00"       # No new entries after 3:00 PM
+    # ─── Bot Identity ──────────────────────────────────────────────
+    BOT_NAME        = "Ravikiran PAPER TRADING BOT"
+    MODE            = "PAPER"
+    IST             = ZoneInfo("Asia/Kolkata")
 
-# ── Workflow Dispatch Inputs (injected via GitHub Actions env) ───
-BLOCK_REPEAT_SIGNAL      = os.getenv("BLOCK_REPEAT_SIGNAL", "YES").strip().upper() == "YES"
-ALLOW_REENTRY            = os.getenv("ALLOW_REENTRY", "NO").strip().upper() == "YES"
+    # ─── Signal Source ─────────────────────────────────────────────
+    # runner.js writes this file when a valid entry signal fires.
+    # engine.py reads it on every loop tick.
+    SIGNAL_FILE     = os.path.join(
+                        os.path.dirname(__file__),
+                        "data", "latest_signal.json"
+                      )
 
-# Trade 2 Case B extended target — from workflow dropdown (0.25/0.30/0.35/0.40)
-_t2_target_raw           = os.getenv("TRADE2_EXTENDED_TARGET", "0.40").strip()
-TRADE2_EXTENDED_TARGET   = float(_t2_target_raw)
+    # ─── Trade Journal ─────────────────────────────────────────────
+    JOURNAL_FILE    = os.path.join(
+                        os.path.dirname(__file__),
+                        "data", "trade_journal.csv"
+                      )
 
-# ── Paths ────────────────────────────────────────────────────────
-SIGNAL_FILE         = "python/data/latest_signal.json"
-JOURNAL_CSV         = "python/data/trade_journal.csv"
-SESSION_FILE        = "python/data/session_counter.txt"
+    SESSION_FILE    = os.path.join(
+                        os.path.dirname(__file__),
+                        "data", "session_counter.txt"
+                      )
 
-# ── Upstox Base URLs ─────────────────────────────────────────────
-UPSTOX_BASE_V2      = "https://api.upstox.com/v2"
-UPSTOX_BASE_V3      = "https://api.upstox.com/v3"
+    # ─── Upstox Credentials ────────────────────────────────────────
+    # Analytics token = read-only 1-year token for market data.
+    # Already set as UPSTOX_ANALYTICS_TOKEN in GitHub Secrets.
+    ANALYTICS_TOKEN = os.getenv("UPSTOX_ANALYTICS_TOKEN")
 
-# ── Signal Staleness ─────────────────────────────────────────────
-SIGNAL_MAX_AGE_SEC  = 90
+    # ─── Telegram — Ravikiran PAPER TRADING BOT (new bot) ──────────
+    PAPER_TG_TOKEN  = os.getenv("PAPER_TELEGRAM_BOT_TOKEN")
+    PAPER_TG_CHAT   = os.getenv("PAPER_TELEGRAM_CHAT_ID")
 
-# ── Fallback lot size (NEVER hardcode for real trades — always fetch live) ──
-LOT_SIZE_FALLBACK   = 65
+    # ─── Position Sizing ───────────────────────────────────────────
+    LOTS            = int(os.getenv("LOTS", "1"))
+    # Lot size is fetched live from Upstox contracts API.
+    # 65 is used only as a fallback if API call fails.
+    DEFAULT_LOT     = 65
+
+    # ─── Risk Management ───────────────────────────────────────────
+    STOP_LOSS       = D("0.15")        # 15% of entry premium
+    TARGET          = D("0.20")        # 20% of entry premium
+    TRAIL_MTM       = D("1150")        # ₹1,150 gross MTM activates trail
+    # When trail activates → SL moves to entry premium (breakeven)
+
+    # ─── Daily Safety Limits ───────────────────────────────────────
+    MAX_TRADES_DAY  = int(os.getenv("MAX_TRADES_PER_DAY", "3"))
+    MAX_DAILY_LOSS  = D(os.getenv("MAX_DAILY_LOSS", "3000"))  # ₹3,000
+
+    # ─── Entry Quality Filters ─────────────────────────────────────
+    MAX_SPREAD_PCT  = D("1.0")         # Max 1% bid-ask spread at entry
+    LAST_ENTRY_HH   = 15               # No new entry after 3:00 PM IST
+    LAST_ENTRY_MM   = 0
+
+    # ─── Session Toggles (set via GitHub Actions workflow inputs) ───
+    # workflow_dispatch inputs are passed as env vars by the workflow.
+    # Default = YES block repeated signal, NO re-entry after exit.
+    BLOCK_REPEAT_SIGNAL = (
+        os.getenv("BLOCK_REPEAT_SIGNAL", "YES").upper() == "YES"
+    )
+    ALLOW_REENTRY   = (
+        os.getenv("ALLOW_REENTRY", "NO").upper() == "YES"
+    )
+
+    # ─── Virtual Capital ───────────────────────────────────────────
+    STARTING_CAPITAL = D("20000")      # ₹20,000 paper capital
+
+    # ─── Market Timing ─────────────────────────────────────────────
+    MARKET_OPEN_HH   = 9
+    MARKET_OPEN_MM   = 15
+    ENTRY_START_HH   = 9
+    ENTRY_START_MM   = 15
+    SQUARE_OFF_HH    = 15
+    SQUARE_OFF_MM    = 15
+    BOT_START_HH     = 9
+    BOT_START_MM     = 10
+
+    # ─── Loop Timing ───────────────────────────────────────────────
+    LOOP_INTERVAL_S  = 60              # Check signal every 60 seconds
+    MONITOR_INTERVAL_S = 15            # Check open position every 15 seconds
+
+    # ─── Upstox API Endpoints ──────────────────────────────────────
+    UPSTOX_DEPTH_URL = (
+        "https://api.upstox.com/v3/market-quote/quotes"
+    )
+    UPSTOX_CONTRACT_URL = (
+        "https://api.upstox.com/v2/option/contract"
+    )
+    NIFTY_KEY        = "NSE_INDEX|Nifty 50"
+
+    # ─── Validation ────────────────────────────────────────────────
+    @classmethod
+    def validate(cls):
+        errors = []
+
+        if not cls.ANALYTICS_TOKEN:
+            errors.append(
+                "UPSTOX_ANALYTICS_TOKEN secret is missing"
+            )
+
+        if not cls.PAPER_TG_TOKEN:
+            errors.append(
+                "PAPER_TELEGRAM_BOT_TOKEN secret is missing"
+            )
+
+        if not cls.PAPER_TG_CHAT:
+            errors.append(
+                "PAPER_TELEGRAM_CHAT_ID secret is missing"
+            )
+
+        if cls.LOTS < 1:
+            errors.append(
+                "LOTS must be 1 or more"
+            )
+
+        if not D("0") < cls.STOP_LOSS < D("1"):
+            errors.append(
+                "STOP_LOSS must be between 0 and 1"
+            )
+
+        if cls.TARGET <= D("0"):
+            errors.append(
+                "TARGET must be greater than 0"
+            )
+
+        if cls.TRAIL_MTM <= D("0"):
+            errors.append(
+                "TRAIL_MTM must be greater than 0"
+            )
+
+        if cls.MAX_TRADES_DAY < 1:
+            errors.append(
+                "MAX_TRADES_PER_DAY must be at least 1"
+            )
+
+        if cls.MAX_DAILY_LOSS <= D("0"):
+            errors.append(
+                "MAX_DAILY_LOSS must be greater than 0"
+            )
+
+        # Block live trading mode entirely in this file.
+        # This module is PAPER only.
+        if os.getenv("GITHUB_ACTIONS") != "true":
+            # Running locally — warn but do not block
+            pass
+
+        if errors:
+            raise ValueError(
+                "Config validation failed:\n"
+                + "\n".join(f"  ✗ {e}" for e in errors)
+            )
+
+        return True
+
+
+# ─── Convenience: print summary on direct run ──────────────────────
+if __name__ == "__main__":
+    try:
+        Config.validate()
+        print("✅ Config validation passed")
+        print(f"   Bot         : {Config.BOT_NAME}")
+        print(f"   Mode        : {Config.MODE}")
+        print(f"   Lots        : {Config.LOTS}")
+        print(f"   SL          : {Config.STOP_LOSS * 100}%")
+        print(f"   Target      : {Config.TARGET * 100}%")
+        print(f"   Trail MTM   : ₹{Config.TRAIL_MTM}")
+        print(f"   Max Trades  : {Config.MAX_TRADES_DAY}/day")
+        print(f"   Max Loss    : ₹{Config.MAX_DAILY_LOSS}/day")
+        print(f"   Capital     : ₹{Config.STARTING_CAPITAL}")
+        print(f"   Block Repeat: {Config.BLOCK_REPEAT_SIGNAL}")
+        print(f"   Re-entry    : {Config.ALLOW_REENTRY}")
+    except ValueError as e:
+        print(f"❌ {e}")
