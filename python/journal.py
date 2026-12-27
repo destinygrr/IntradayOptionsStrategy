@@ -1,340 +1,214 @@
-# python/journal.py
-# Cumulative trade journal — CSV, grows every day forever
-# Tracks session numbers, weekly summaries, 30-session report
-# Never deletes old data — append only
+"""
+journal.py
+──────────
+Cumulative CSV journal across all sessions. Never deleted.
+Tracks: session, date, trade no, direction, entry/exit fills, P&L, charges, slippage, win/loss.
+Generates weekly stats every Friday EOD.
+Generates 30-session milestone report after session 30.
+"""
 
-import csv
 import os
-from datetime import datetime, date
-from decimal import Decimal
+import csv
+import logging
+from datetime import datetime, date, timedelta
 from pathlib import Path
+import pandas as pd
+import numpy as np
+from config import JOURNAL_CSV, SESSION_FILE, STARTING_CAPITAL
 
-from config import Config
+logger = logging.getLogger(__name__)
 
-D = Decimal
-
-# ── CSV column headers ─────────────────────────────────────────────────────────
-HEADERS = [
-    "session_number",
-    "trade_date",
-    "trade_number_today",
-    "direction",
-    "atm_strike",
-    "expiry",
-    "lot_size",
-    "quantity",
-    "signal_name",
-    "confidence",
-    "total_score",
-    "signal_premium",
-    "best_bid_at_entry",
-    "best_ask_at_entry",
-    "fill_price",
-    "slippage_rs",
-    "slippage_pct",
-    "initial_sl",
-    "target",
-    "trail_trigger",
-    "trail_activated",
-    "trail_activated_at",
-    "highest_mtm",
-    "exit_price",
-    "exit_reason",
-    "gross_pnl",
-    "capital_deployed",
-    "entry_time",
-    "exit_time",
-    "entry_spot",
-    "vix",
-    "support_strike",
-    "resistance_strike",
-    "running_capital",
+JOURNAL_FIELDS = [
+    "session_no", "date", "trade_no", "direction",
+    "strike", "expiry", "lot_size",
+    "signal_premium", "entry_fill", "exit_fill",
+    "qty", "gross_pnl", "charges", "slippage_rs",
+    "net_pnl", "recovery_target", "result",
+    "exit_reason", "entry_time", "exit_time"
 ]
 
 
-def _ensure_journal():
-    """Create journal CSV with headers if it does not exist."""
-    Path(Config.JOURNAL_FILE).parent.mkdir(parents=True, exist_ok=True)
-    if not os.path.exists(Config.JOURNAL_FILE):
-        with open(Config.JOURNAL_FILE, "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=HEADERS)
-            writer.writeheader()
+class JournalManager:
 
+    def __init__(self):
+        self._ensure_csv()
+        self.session_no = self._load_or_create_session()
 
-def _get_session_number() -> int:
-    """
-    Returns today's session number.
-    Increments counter file once per calendar day.
-    """
-    Path(Config.SESSION_FILE).parent.mkdir(parents=True, exist_ok=True)
+    # ── Setup ──────────────────────────────────────────────────────────────────
+    def _ensure_csv(self):
+        path = Path(JOURNAL_CSV)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            with open(JOURNAL_CSV, "w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDS)
+                writer.writeheader()
+            logger.info("Journal CSV created.")
 
-    today_str = date.today().isoformat()
+    def _load_or_create_session(self) -> int:
+        today_str = date.today().isoformat()
+        path      = Path(SESSION_FILE)
 
-    # Format of session file: "DATE,SESSION_NUMBER"
-    if os.path.exists(Config.SESSION_FILE):
-        with open(Config.SESSION_FILE, "r") as f:
-            content = f.read().strip()
-        if content:
-            parts = content.split(",")
-            if len(parts) == 2:
-                stored_date, stored_num = parts[0], parts[1]
-                if stored_date == today_str:
-                    return int(stored_num)   # Same day — return existing number
-
-    # New day — increment
-    # Find the last session number from the journal CSV
-    last_num = 0
-    if os.path.exists(Config.JOURNAL_FILE):
-        with open(Config.JOURNAL_FILE, "r", newline="") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                try:
-                    n = int(row.get("session_number", 0))
-                    if n > last_num:
-                        last_num = n
-                except (ValueError, TypeError):
-                    pass
-
-    new_num = last_num + 1
-
-    with open(Config.SESSION_FILE, "w") as f:
-        f.write(f"{today_str},{new_num}")
-
-    return new_num
-
-
-def get_session_number() -> int:
-    """Public wrapper — returns today's session number."""
-    return _get_session_number()
-
-
-def _count_trades_today() -> int:
-    """Returns number of trades logged today (for trade_number_today)."""
-    if not os.path.exists(Config.JOURNAL_FILE):
-        return 0
-    today_str = date.today().isoformat()
-    count = 0
-    with open(Config.JOURNAL_FILE, "r", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if row.get("trade_date") == today_str:
-                count += 1
-    return count
-
-
-def log_trade(
-    position,              # risk.Position
-    exit_price: Decimal,
-    exit_fill : dict,
-    exit_reason: str,
-    exit_time : str,
-    running_capital: Decimal,
-    signal    : dict,
-    trail_activated_at: str = "",
-) -> int:
-    """
-    Appends one completed trade to the journal CSV.
-    Returns the session number for this trade.
-    """
-    _ensure_journal()
-    session_num     = _get_session_number()
-    trade_num_today = _count_trades_today() + 1
-    today_str       = date.today().isoformat()
-
-    gross_pnl = position.mtm(exit_price)
-    slippage  = position.entry_price - position.signal_premium  # positive = paid more
-
-    row = {
-        "session_number"     : session_num,
-        "trade_date"         : today_str,
-        "trade_number_today" : trade_num_today,
-        "direction"          : position.direction,
-        "atm_strike"         : position.atm_strike,
-        "expiry"             : position.expiry,
-        "lot_size"           : position.lot_size,
-        "quantity"           : position.quantity,
-        "signal_name"        : position.signal_name,
-        "confidence"         : position.confidence,
-        "total_score"        : position.total_score,
-        "signal_premium"     : float(position.signal_premium),
-        "best_bid_at_entry"  : float(exit_fill.get("best_bid", 0)),
-        "best_ask_at_entry"  : float(exit_fill.get("best_ask", 0)),
-        "fill_price"         : float(position.entry_price),
-        "slippage_rs"        : float(slippage),
-        "slippage_pct"       : float(
-            slippage / position.signal_premium * 100
-            if position.signal_premium > D("0") else D("0")
-        ),
-        "initial_sl"         : float(position.initial_sl),
-        "target"             : float(position.target),
-        "trail_trigger"      : float(position.trail_trigger),
-        "trail_activated"    : "YES" if position.trail_active else "NO",
-        "trail_activated_at" : trail_activated_at,
-        "highest_mtm"        : float(position.highest_mtm),
-        "exit_price"         : float(exit_price),
-        "exit_reason"        : exit_reason,
-        "gross_pnl"          : float(gross_pnl),
-        "capital_deployed"   : float(position.capital_deployed),
-        "entry_time"         : position.entry_time,
-        "exit_time"          : exit_time,
-        "entry_spot"         : float(position.entry_spot),
-        "vix"                : signal.get("vix", ""),
-        "support_strike"     : signal.get("support_strike", ""),
-        "resistance_strike"  : signal.get("resistance_strike", ""),
-        "running_capital"    : float(running_capital),
-    }
-
-    with open(Config.JOURNAL_FILE, "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=HEADERS)
-        writer.writerow(row)
-
-    print(
-        f"📒 Journal: Session #{session_num} Trade #{trade_num_today} "
-        f"logged — {exit_reason} ₹{float(gross_pnl):+,.2f}"
-    )
-    return session_num
-
-
-def get_daily_pnl() -> Decimal:
-    """Returns total gross P&L for today from journal."""
-    if not os.path.exists(Config.JOURNAL_FILE):
-        return D("0")
-    today_str = date.today().isoformat()
-    total = D("0")
-    with open(Config.JOURNAL_FILE, "r", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if row.get("trade_date") == today_str:
-                try:
-                    total += D(str(row["gross_pnl"]))
-                except Exception:
-                    pass
-    return total
-
-
-def get_running_capital() -> Decimal:
-    """Returns current capital = starting capital + all historical P&L."""
-    if not os.path.exists(Config.JOURNAL_FILE):
-        return Config.STARTING_CAPITAL
-    total_pnl = D("0")
-    with open(Config.JOURNAL_FILE, "r", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            try:
-                total_pnl += D(str(row["gross_pnl"]))
-            except Exception:
-                pass
-    return Config.STARTING_CAPITAL + total_pnl
-
-
-def get_daily_trades() -> list:
-    """Returns list of today's trades for EOD summary."""
-    if not os.path.exists(Config.JOURNAL_FILE):
-        return []
-    today_str = date.today().isoformat()
-    trades = []
-    with open(Config.JOURNAL_FILE, "r", newline="") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if row.get("trade_date") == today_str:
-                trades.append({
-                    "direction": row["direction"],
-                    "atm_strike": row["atm_strike"],
-                    "pnl"      : D(str(row["gross_pnl"])),
-                    "reason"   : row["exit_reason"],
-                })
-    return trades
-
-
-def get_weekly_stats() -> dict | None:
-    """
-    Returns weekly stats if today is Friday.
-    Returns None on other days.
-    """
-    if datetime.now(Config.IST).weekday() != 4:   # 4 = Friday
-        return None
-    return _compute_stats(days=5)
-
-
-def get_session_stats(session_count: int) -> dict:
-    """Returns cumulative stats across given number of sessions."""
-    return _compute_stats(sessions=session_count)
-
-
-def _compute_stats(days: int = None, sessions: int = None) -> dict:
-    """Internal stats calculator."""
-    if not os.path.exists(Config.JOURNAL_FILE):
-        return {}
-
-    rows = []
-    with open(Config.JOURNAL_FILE, "r", newline="") as f:
-        reader = csv.DictReader(f)
-        all_rows = list(reader)
-
-    if days:
-        # Last N calendar days
-        cutoff = date.today().toordinal() - days
-        rows = [
-            r for r in all_rows
-            if date.fromisoformat(r["trade_date"]).toordinal() >= cutoff
-        ]
-    elif sessions:
-        # Last N sessions by session_number
-        all_sessions = sorted(set(
-            int(r["session_number"]) for r in all_rows
-            if r.get("session_number")
-        ))
-        if len(all_sessions) >= sessions:
-            cutoff_session = all_sessions[-sessions]
-            rows = [
-                r for r in all_rows
-                if int(r.get("session_number", 0)) >= cutoff_session
-            ]
+        if path.exists():
+            lines = path.read_text().strip().splitlines()
+            for line in reversed(lines):
+                parts = line.split(",")
+                if len(parts) == 2:
+                    if parts[0].strip() == today_str:
+                        logger.info(f"Resuming session #{parts[1].strip()} for today.")
+                        return int(parts[1].strip())
+            # New day — increment
+            last_session = int(lines[-1].split(",")[1].strip()) if lines else 0
+            new_session  = last_session + 1
         else:
-            rows = all_rows
+            new_session = 1
 
-    if not rows:
-        return {}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(SESSION_FILE, "a") as f:
+            f.write(f"{today_str},{new_session}\n")
+        logger.info(f"New session #{new_session} created.")
+        return new_session
 
-    pnls        = [D(str(r["gross_pnl"])) for r in rows]
-    wins        = [p for p in pnls if p > D("0")]
-    losses      = [p for p in pnls if p < D("0")]
-    total_pnl   = sum(pnls)
-    win_rate    = len(wins) / len(pnls) * 100 if pnls else 0
+    # ── Write Trade Row ────────────────────────────────────────────────────────
+    def log_trade(
+        self,
+        trade_no: int,
+        direction: str,
+        strike: int,
+        expiry: str,
+        lot_size: int,
+        signal_premium: float,
+        entry_fill: float,
+        exit_fill: float,
+        qty: int,
+        charges: float,
+        slippage_rs: float,
+        exit_reason: str,
+        entry_time: str,
+        exit_time: str,
+        recovery_target: float = 0.0
+    ):
+        gross_pnl = round((exit_fill - entry_fill) * qty, 2)
+        net_pnl   = round(gross_pnl - charges - slippage_rs, 2)
+        result    = "WIN" if net_pnl > 0 else "LOSS"
 
-    # Max drawdown: largest drop from running peak
-    running = D("0")
-    peak    = D("0")
-    max_dd  = D("0")
-    for p in pnls:
-        running += p
-        if running > peak:
-            peak = running
-        dd = peak - running
-        if dd > max_dd:
-            max_dd = dd
+        row = {
+            "session_no":      self.session_no,
+            "date":            date.today().isoformat(),
+            "trade_no":        trade_no,
+            "direction":       direction,
+            "strike":          strike,
+            "expiry":          expiry,
+            "lot_size":        lot_size,
+            "signal_premium":  signal_premium,
+            "entry_fill":      entry_fill,
+            "exit_fill":       exit_fill,
+            "qty":             qty,
+            "gross_pnl":       gross_pnl,
+            "charges":         round(charges, 2),
+            "slippage_rs":     round(slippage_rs, 2),
+            "net_pnl":         net_pnl,
+            "recovery_target": round(recovery_target, 2),
+            "result":          result,
+            "exit_reason":     exit_reason,
+            "entry_time":      entry_time,
+            "exit_time":       exit_time
+        }
 
-    # Average R:R (avg win / avg loss magnitude)
-    avg_win  = sum(wins) / len(wins)   if wins   else D("0")
-    avg_loss = sum(losses) / len(losses) if losses else D("0")
-    avg_rr   = (
-        abs(avg_win / avg_loss)
-        if avg_loss != D("0") else D("0")
-    )
+        with open(JOURNAL_CSV, "a", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=JOURNAL_FIELDS)
+            writer.writerow(row)
 
-    unique_sessions = len(set(r.get("session_number") for r in rows))
+        logger.info(f"Journal: Session {self.session_no} Trade {trade_no} logged. Net={net_pnl}")
+        return net_pnl
 
-    return {
-        "sessions"    : unique_sessions,
-        "total_trades": len(pnls),
-        "wins"        : len(wins),
-        "losses"      : len(losses),
-        "win_rate"    : win_rate,
-        "gross_pnl"   : total_pnl,
-        "max_drawdown": max_dd,
-        "avg_win"     : avg_win,
-        "avg_loss"    : avg_loss,
-        "avg_rr"      : avg_rr,
-        "best_trade"  : max(pnls) if pnls else D("0"),
-        "worst_trade" : min(pnls) if pnls else D("0"),
-    }
+    # ── Stats Calculation ──────────────────────────────────────────────────────
+    def _load_df(self) -> pd.DataFrame:
+        try:
+            df = pd.read_csv(JOURNAL_CSV)
+            if df.empty:
+                return df
+            df["net_pnl"] = pd.to_numeric(df["net_pnl"], errors="coerce").fillna(0)
+            df["date"]    = pd.to_datetime(df["date"], errors="coerce")
+            return df
+        except Exception as e:
+            logger.error(f"Journal load error: {e}")
+            return pd.DataFrame()
+
+    def get_all_time_stats(self) -> dict:
+        df = self._load_df()
+        if df.empty:
+            return {}
+
+        total_trades  = len(df)
+        wins          = len(df[df["result"] == "WIN"])
+        losses        = total_trades - wins
+        win_rate      = (wins / total_trades * 100) if total_trades > 0 else 0.0
+        total_pnl     = df["net_pnl"].sum()
+
+        # Max drawdown using cumulative P&L from STARTING_CAPITAL
+        df_sorted       = df.sort_values(["date", "trade_no"])
+        df_sorted["cum_pnl"] = df_sorted["net_pnl"].cumsum() + STARTING_CAPITAL
+        rolling_max     = df_sorted["cum_pnl"].cummax()
+        drawdown_series = df_sorted["cum_pnl"] - rolling_max
+        max_drawdown    = float(drawdown_series.min())
+        current_capital = float(df_sorted["cum_pnl"].iloc[-1]) if not df_sorted.empty else STARTING_CAPITAL
+
+        return {
+            "total_trades":    total_trades,
+            "wins":            wins,
+            "losses":          losses,
+            "win_rate":        round(win_rate, 2),
+            "total_pnl":       round(float(total_pnl), 2),
+            "max_drawdown":    round(max_drawdown, 2),
+            "current_capital": round(current_capital, 2)
+        }
+
+    def get_weekly_stats(self) -> dict:
+        df = self._load_df()
+        if df.empty:
+            return {}
+
+        # This week = Mon–Fri of current week
+        today        = pd.Timestamp.today().normalize()
+        week_start   = today - timedelta(days=today.weekday())  # Monday
+        week_df      = df[df["date"] >= week_start]
+
+        total_trades     = len(week_df)
+        wins             = len(week_df[week_df["result"] == "WIN"])
+        losses           = total_trades - wins
+        win_rate         = (wins / total_trades * 100) if total_trades > 0 else 0.0
+        week_pnl         = float(week_df["net_pnl"].sum())
+        sessions_this_wk = int(week_df["session_no"].nunique()) if total_trades > 0 else 0
+
+        # All-time stats for drawdown + capital
+        all_stats = self.get_all_time_stats()
+
+        return {
+            "sessions_this_week": sessions_this_wk,
+            "total_trades":       total_trades,
+            "wins":               wins,
+            "losses":             losses,
+            "win_rate":           round(win_rate, 2),
+            "week_pnl":           round(week_pnl, 2),
+            "max_drawdown":       all_stats.get("max_drawdown", 0.0),
+            "current_capital":    all_stats.get("current_capital", STARTING_CAPITAL)
+        }
+
+    def get_30_session_stats(self) -> dict:
+        return self.get_all_time_stats()
+
+    # ── Trigger Checks ─────────────────────────────────────────────────────────
+    def is_friday_eod(self) -> bool:
+        """True if today is Friday and time is 15:30 IST or later."""
+        now = datetime.now()
+        return now.weekday() == 4 and now.hour == 15 and now.minute >= 30
+
+    def is_30th_session(self) -> bool:
+        return self.session_no == 30
+
+    def get_session_no(self) -> int:
+        return self.session_no
+
+
+# ── Singleton ──────────────────────────────────────────────────────────────────
+journal = JournalManager()
