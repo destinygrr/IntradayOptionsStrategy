@@ -1,49 +1,47 @@
-"""
-run_paper.py
-────────────
-Entry point for Ravikiran PAPER TRADING BOT.
-GitHub Actions runs: python python/run_paper.py
-
-Blocks LIVE trading mode from running on GitHub Actions.
-Live mode is for laptop only (future, after 30 sessions).
-"""
+# python/run_paper.py
+# Entry point for Ravikiran PAPER TRADING BOT
+# Called by GitHub Actions nifty-signals.yml
+# Usage: python python/run_paper.py
 
 import os
 import sys
-import logging
-from datetime import datetime
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s — %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
-)
+# ── Path fix: allow imports from python/ folder ───────────────────────────────
+sys.path.insert(0, os.path.dirname(__file__))
 
-logger = logging.getLogger("run_paper")
+from config import Config
+from engine import PaperEngine
 
-# ── Safety Block: LIVE mode blocked on GitHub Actions ─────────────────────────
-LIVE_TRADING_ENABLED = os.getenv("LIVE_TRADING_ENABLED", "false").lower() == "true"
-IS_GITHUB_ACTIONS    = os.getenv("GITHUB_ACTIONS", "false").lower() == "true"
 
-if LIVE_TRADING_ENABLED and IS_GITHUB_ACTIONS:
-    logger.critical(
-        "LIVE_TRADING_ENABLED=true is BLOCKED on GitHub Actions. "
-        "Live trading runs from laptop only. Exiting."
-    )
-    sys.exit(1)
+def main():
+    print("=" * 50)
+    print("  Ravikiran PAPER TRADING BOT")
+    print("  Powered by Ravikiran BOT signals")
+    print("=" * 50)
 
-if LIVE_TRADING_ENABLED:
-    logger.warning("LIVE mode is set. This build does not support live order placement yet.")
-    sys.exit(0)
+    # Validate all secrets and config before starting
+    try:
+        Config.validate()
+        print("✅ Config validation passed")
+    except ValueError as e:
+        print(f"❌ Config validation failed:\n{e}")
+        sys.exit(1)
 
-# ── Paper mode only ────────────────────────────────────────────────────────────
-logger.info("=" * 60)
-logger.info("  Ravikiran PAPER TRADING BOT — Starting")
-logger.info(f"  Mode: PAPER | Time: {datetime.now().isoformat()}")
-logger.info("=" * 60)
+    # Print key settings
+    print(f"   Session mode   : {Config.MODE}")
+    print(f"   Block repeat   : {Config.BLOCK_REPEAT_SIGNAL}")
+    print(f"   Re-entry       : {Config.ALLOW_REENTRY}")
+    print(f"   Max trades/day : {Config.MAX_TRADES_DAY}")
+    print(f"   Trail MTM      : ₹{Config.TRAIL_MTM}")
+    print(f"   Capital        : ₹{Config.STARTING_CAPITAL:,.0f}")
+    print(f"   Signal file    : {Config.SIGNAL_FILE}")
+    print(f"   Journal file   : {Config.JOURNAL_FILE}")
+    print("-" * 50)
 
-from engine import StrategyEngine
+    # Start engine
+    engine = PaperEngine()
+    engine.run()
+
 
 if __name__ == "__main__":
-    engine = StrategyEngine()
-    engine.run()
+    main()
