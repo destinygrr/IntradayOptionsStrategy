@@ -1,7 +1,16 @@
 # python/risk.py
-# Trade state + SL / Target / Trail decision engine
-# Shared logic for PAPER (and future LIVE) model
-# signalEngine.js is NEVER touched — this is purely execution-side risk
+# Trade state + SL / Target / MTM exit decision engine
+#
+# KEY RULE CHANGE:
+# ₹1,100 MTM hit = EXIT IMMEDIATELY (not trail SL)
+# No trailing stop logic — clean exit at ₹1,100 MTM
+#
+# Exit reasons:
+#   MTM_PROFIT  → ₹1,100 gross MTM hit → exit + stop day
+#   TARGET      → 20% premium hit → exit + stop day
+#   INITIAL_SL  → 15% loss hit → exit, allow next trade
+#   EOD_EXIT    → 3:15 PM forced exit
+#   HOLD        → no trigger, keep monitoring
 
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -12,11 +21,10 @@ from config import Config
 D = Decimal
 
 ExitReason = Literal[
+    "MTM_PROFIT",
     "TARGET",
     "INITIAL_SL",
-    "TRAIL_SL",
     "EOD_EXIT",
-    "TRAIL_ACTIVATED",
     "HOLD",
 ]
 
@@ -26,61 +34,67 @@ class Position:
     """
     Represents one open paper trade.
     All price fields use Decimal for precision.
+
+    Three exit conditions only:
+    1. MTM >= ₹1,100   → MTM_PROFIT (immediate exit, stop day)
+    2. price >= target  → TARGET     (immediate exit, stop day)
+    3. price <= sl      → INITIAL_SL (exit, allow next trade if < max)
     """
 
     # Identity
     symbol        : str
     instrument_key: str
-    direction     : str          # "CE" or "PE"
+    direction     : str       # "CE" or "PE"
     atm_strike    : int
     expiry        : str
 
     # Sizing
     lot_size      : int
-    quantity      : int          # lot_size × Config.LOTS
+    quantity      : int       # lot_size × Config.LOTS
 
-    # Fill details (from paper_broker.py)
-    entry_price   : Decimal      # actual simulated fill (ask-based VWAP)
-    signal_premium: Decimal      # signal LTP from runner.js (for comparison)
+    # Fill details
+    entry_price   : Decimal   # actual ask-based VWAP fill
+    signal_premium: Decimal   # LTP from runner.js (for slippage comparison)
     entry_spot    : Decimal
     entry_delta   : Decimal
 
     # Timestamps
-    entry_time    : str          # IST time string e.g. "11:53:00 AM"
+    entry_time    : str       # "11:53:00 AM" IST
 
-    # Risk levels (calculated at entry from actual fill price)
+    # Signal context
+    signal_name   : str = ""
+    confidence    : str = ""
+    total_score   : int = 0
+
+    # Calculated at entry — stored for alerts + journal
     initial_sl    : Decimal = field(init=False)
     target        : Decimal = field(init=False)
-    trail_trigger : Decimal = field(init=False)   # premium at which trail activates
+    mtm_trigger   : Decimal = field(init=False)   # premium at which ₹1,100 MTM fires
 
-    # State
-    trail_active  : bool    = False
-    current_sl    : Decimal = field(init=False)
+    # Running peak MTM — tracked for journal only
     highest_mtm   : Decimal = field(default_factory=lambda: D("0"))
 
-    # Signal context (for journal + alerts)
-    signal_name   : str     = ""
-    confidence    : str     = ""
-    total_score   : int     = 0
-
     def __post_init__(self):
-        self.entry_price   = D(str(self.entry_price))
+        self.entry_price    = D(str(self.entry_price))
         self.signal_premium = D(str(self.signal_premium))
-        self.entry_spot    = D(str(self.entry_spot))
-        self.entry_delta   = D(str(self.entry_delta))
+        self.entry_spot     = D(str(self.entry_spot))
+        self.entry_delta    = D(str(self.entry_delta))
 
         if self.quantity <= 0:
             raise ValueError(f"Invalid quantity: {self.quantity}")
         if self.entry_price <= D("0"):
             raise ValueError(f"Invalid entry price: {self.entry_price}")
 
-        # Risk levels based on ACTUAL fill price (not signal premium)
-        self.initial_sl    = self.entry_price * (D("1") - Config.STOP_LOSS)
-        self.target        = self.entry_price * (D("1") + Config.TARGET)
-        self.trail_trigger = (
+        # Risk levels — all based on ACTUAL fill price
+        self.initial_sl   = self.entry_price * (D("1") - Config.STOP_LOSS)
+        self.target       = self.entry_price * (D("1") + Config.TARGET)
+
+        # Premium level at which ₹1,100 gross MTM is reached
+        # MTM = (price - entry) * qty = 1100
+        # price = entry + (1100 / qty)
+        self.mtm_trigger  = (
             self.entry_price + Config.TRAIL_MTM / self.quantity
         )
-        self.current_sl    = self.initial_sl
 
     # ── Computed properties ────────────────────────────────────────
 
@@ -90,21 +104,23 @@ class Position:
 
     @property
     def max_risk_rs(self) -> Decimal:
-        """Maximum possible loss in ₹ (at initial SL)."""
+        """Maximum possible loss in ₹ at initial SL."""
         return (self.entry_price - self.initial_sl) * self.quantity
 
     @property
     def target_profit_rs(self) -> Decimal:
-        """Expected profit in ₹ if target hit."""
+        """Expected profit in ₹ if 20% target hit."""
         return (self.target - self.entry_price) * self.quantity
+
+    @property
+    def mtm_profit_rs(self) -> Decimal:
+        """Expected profit in ₹ at ₹1,100 MTM trigger."""
+        return Config.TRAIL_MTM   # always ₹1,100 by definition
 
     # ── MTM calculation ───────────────────────────────────────────
 
     def mtm(self, executable_bid: Decimal) -> Decimal:
-        """
-        Gross MTM P&L based on current executable bid (best bid from depth).
-        Positive = profit, negative = loss.
-        """
+        """Gross MTM P&L at current executable bid."""
         return (D(str(executable_bid)) - self.entry_price) * self.quantity
 
     # ── Main evaluate loop ────────────────────────────────────────
@@ -115,60 +131,54 @@ class Position:
         force_exit: bool = False,
     ) -> ExitReason:
         """
-        Called on every monitoring tick with the current best executable bid.
+        Called on every monitoring tick.
 
-        Decision priority (in order):
-        1. EOD forced exit
-        2. Target hit
-        3. SL hit (initial or trailed)
-        4. Trail activation check
+        Decision order:
+        1. EOD forced exit (3:15 PM)
+        2. MTM >= ₹1,100  → MTM_PROFIT (exit + stop day)
+        3. price >= target → TARGET     (exit + stop day)
+        4. price <= SL     → INITIAL_SL (exit + allow next trade)
         5. HOLD
 
-        Updates:
-        - highest_mtm: running peak MTM
-        - trail_active: set True once trail activates (never resets)
-        - current_sl: moves to entry_price when trail activates
-
-        Returns ExitReason string.
+        Updates highest_mtm on every tick for journal.
         """
         price = D(str(executable_bid))
 
         if price <= D("0"):
             raise ValueError(f"Invalid executable bid: {price}")
 
-        current_mtm = self.mtm(price)
+        current_mtm      = self.mtm(price)
         self.highest_mtm = max(current_mtm, self.highest_mtm)
 
         # 1. EOD forced exit
         if force_exit:
             return "EOD_EXIT"
 
-        # 2. Target hit
+        # 2. MTM profit exit — ₹1,100 gross reached → exit immediately
+        if current_mtm >= Config.TRAIL_MTM:
+            return "MTM_PROFIT"
+
+        # 3. 20% target hit
         if price >= self.target:
             return "TARGET"
 
-        # 3. SL hit
-        if price <= self.current_sl:
-            return "TRAIL_SL" if self.trail_active else "INITIAL_SL"
+        # 4. 15% SL hit
+        if price <= self.initial_sl:
+            return "INITIAL_SL"
 
-        # 4. Trail activation (only once)
-        if not self.trail_active and current_mtm >= Config.TRAIL_MTM:
-            self.trail_active = True
-            self.current_sl   = self.entry_price   # Move SL to breakeven
-            return "TRAIL_ACTIVATED"
-
-        # 5. All good
+        # 5. All good — keep holding
         return "HOLD"
 
     # ── Summary string for logs ───────────────────────────────────
 
     def summary(self, current_bid: Decimal) -> str:
+        current_mtm = self.mtm(D(str(current_bid)))
         return (
             f"{self.atm_strike} {self.direction} | "
             f"Entry ₹{self.entry_price:.2f} | "
             f"Bid ₹{current_bid:.2f} | "
-            f"SL ₹{self.current_sl:.2f} | "
+            f"SL ₹{self.initial_sl:.2f} | "
             f"Target ₹{self.target:.2f} | "
-            f"Trail {'ON' if self.trail_active else 'OFF'} | "
-            f"MTM ₹{self.mtm(current_bid):.2f}"
+            f"MTM Trigger ₹{self.mtm_trigger:.2f} | "
+            f"MTM ₹{current_mtm:.2f}"
         )
