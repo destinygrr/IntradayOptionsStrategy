@@ -1,109 +1,176 @@
-"""
-paper_broker.py
-───────────────
-Simulates realistic fills using Upstox depth data.
-BUY  = walk ASK levels lowest first  → VWAP
-SELL = walk BID levels highest first → VWAP
+# python/paper_broker.py
+# Realistic bid/ask depth-based fill simulation
+# Entry  = VWAP of ask levels filled (best ask first)
+# Exit   = VWAP of bid levels filled (best bid first)
+# Never invents a fill — raises InsufficientLiquidity if depth is thin
 
-Spread > 1% at ENTRY = reject (InsufficientLiquidity).
-No spread check on EXIT.
-Never invent a fill — if liquidity is insufficient, return None (retry next tick).
-"""
+from decimal import Decimal, ROUND_HALF_UP
+from config import Config
 
-import logging
-from config import LOT_SIZE_FALLBACK
+D = Decimal
 
-logger = logging.getLogger(__name__)
 
-SPREAD_REJECT_PCT = 0.01   # 1% max spread at entry
+class InsufficientLiquidity(Exception):
+    """Raised when available depth cannot fill the full order quantity."""
+    pass
+
+
+class SpreadTooWide(Exception):
+    """Raised when bid-ask spread exceeds MAX_SPREAD_PCT at entry."""
+    pass
 
 
 class PaperBroker:
 
     @staticmethod
-    def _vwap_fill(levels: list, qty_needed: int) -> float | None:
+    def _vwap_fill(levels: list, quantity: int) -> dict:
         """
-        Walks through bid or ask levels filling qty_needed lots.
-        Returns VWAP fill price or None if insufficient liquidity.
+        Walks through price levels and fills as much as available.
+
+        Args:
+            levels  : list of (price: Decimal, qty: int)
+                      Asks sorted LOW→HIGH for entry
+                      Bids sorted HIGH→LOW for exit
+            quantity: total shares/units to fill
+
+        Returns:
+            {
+                average_price : Decimal (VWAP of fills)
+                quantity      : int
+                total_value   : Decimal
+                fills         : list of {price, quantity}
+                slippage_levels: int (how many levels needed)
+            }
+
+        Raises InsufficientLiquidity if remaining > 0 after all levels exhausted.
         """
-        filled_qty   = 0
-        filled_value = 0.0
+        remaining   = quantity
+        total_value = D("0")
+        fills       = []
 
-        for level in levels:
-            price     = float(level.get("price", 0))
-            available = int(level.get("quantity", 0))
+        for price, available in levels:
+            price     = D(str(price))
+            available = int(available)
 
-            if price <= 0 or available <= 0:
+            if price <= D("0") or available <= 0:
                 continue
 
-            take = min(available, qty_needed - filled_qty)
-            filled_qty   += take
-            filled_value += price * take
+            filled       = min(remaining, available)
+            level_value  = price * filled
+            total_value += level_value
 
-            if filled_qty >= qty_needed:
+            fills.append({
+                "price"   : price,
+                "quantity": filled,
+            })
+
+            remaining -= filled
+            if remaining == 0:
                 break
 
-        if filled_qty < qty_needed:
-            logger.warning(
-                f"InsufficientLiquidity: needed {qty_needed}, got {filled_qty}. Will retry next tick."
+        if remaining > 0:
+            filled_so_far = quantity - remaining
+            raise InsufficientLiquidity(
+                f"Could only fill {filled_so_far} of {quantity} units. "
+                f"Remaining {remaining} units have no depth. "
+                f"Position NOT entered."
             )
-            return None
 
-        return round(filled_value / filled_qty, 2)
+        avg_price = (total_value / quantity).quantize(
+            D("0.01"), rounding=ROUND_HALF_UP
+        )
 
-    # ── Entry (BUY) ────────────────────────────────────────────────────────────
-    def simulate_buy(self, depth: dict, qty: int) -> dict | None:
+        return {
+            "average_price"  : avg_price,
+            "quantity"       : quantity,
+            "total_value"    : total_value,
+            "fills"          : fills,
+            "slippage_levels": len(fills),
+        }
+
+    def buy(self, depth: dict, quantity: int) -> dict:
         """
-        Simulates a BUY fill.
-        Checks spread > 1% → rejects with reason.
-        Returns {'fill_price': float, 'spread_pct': float} or None.
+        Simulates a BUY entry using ask-side depth.
+
+        Steps:
+        1. Check spread ≤ MAX_SPREAD_PCT (entry quality filter)
+        2. Fill at ask levels (lowest ask first)
+        3. Return fill details including slippage vs signal premium
+
+        Args:
+            depth    : from market_data.MarketData.get_depth()
+            quantity : number of units (lot_size × lots)
+
+        Returns fill dict with average_price, quantity, fills etc.
+
+        Raises:
+            SpreadTooWide          if spread > Config.MAX_SPREAD_PCT
+            InsufficientLiquidity  if ask depth is insufficient
         """
-        asks = depth.get("asks", [])
-        bids = depth.get("bids", [])
+        best_bid = depth["bids"][0][0]
+        best_ask = depth["asks"][0][0]
 
-        if not asks or not bids:
-            logger.warning("Empty depth — cannot simulate BUY.")
-            return None
-
-        best_ask = float(asks[0]["price"])
-        best_bid = float(bids[0]["price"])
-
-        spread_pct = (best_ask - best_bid) / best_ask if best_ask > 0 else 1.0
-
-        if spread_pct > SPREAD_REJECT_PCT:
-            logger.warning(
-                f"BUY rejected: spread {spread_pct*100:.2f}% > 1%. "
-                f"best_bid={best_bid} best_ask={best_ask}"
+        # Spread check (entry quality filter — does NOT apply on exit)
+        spread_pct = ((best_ask - best_bid) / best_ask) * D("100")
+        if spread_pct > Config.MAX_SPREAD_PCT:
+            raise SpreadTooWide(
+                f"Spread {spread_pct:.2f}% exceeds max {Config.MAX_SPREAD_PCT}% — "
+                f"entry rejected. Bid ₹{best_bid} / Ask ₹{best_ask}"
             )
-            return {"fill_price": None, "spread_pct": spread_pct, "rejected": True}
 
-        fill = self._vwap_fill(asks, qty)
-        if fill is None:
-            return None
+        fill = self._vwap_fill(depth["asks"], quantity)
+        fill["side"]     = "BUY"
+        fill["best_bid"] = best_bid
+        fill["best_ask"] = best_ask
+        fill["spread_pct"] = spread_pct
+        return fill
 
-        logger.info(f"BUY FILL: ₹{fill:.2f} | spread={spread_pct*100:.2f}%")
-        return {"fill_price": fill, "spread_pct": spread_pct, "rejected": False}
-
-    # ── Exit (SELL) ────────────────────────────────────────────────────────────
-    def simulate_sell(self, depth: dict, qty: int) -> dict | None:
+    def sell(self, depth: dict, quantity: int) -> dict:
         """
-        Simulates a SELL fill.
-        No spread check on exit.
-        Returns {'fill_price': float} or None if insufficient liquidity.
+        Simulates a SELL exit using bid-side depth.
+
+        Note: NO spread check on exit.
+        If depth is insufficient → raises InsufficientLiquidity.
+        Caller must retry on next tick — NEVER invent a fill.
+
+        Args:
+            depth    : from market_data.MarketData.get_depth()
+            quantity : must match original entry quantity
+
+        Returns fill dict with average_price, quantity, fills etc.
         """
-        bids = depth.get("bids", [])
+        fill = self._vwap_fill(depth["bids"], quantity)
+        fill["side"]     = "SELL"
+        fill["best_bid"] = depth["bids"][0][0]
+        fill["best_ask"] = depth["asks"][0][0]
+        return fill
 
-        if not bids:
-            logger.warning("Empty bids — cannot simulate SELL.")
-            return None
+    @staticmethod
+    def slippage(signal_premium: Decimal, fill_price: Decimal) -> dict:
+        """
+        Calculates slippage between signal LTP and actual fill price.
 
-        fill = self._vwap_fill(bids, qty)
-        if fill is None:
-            return None
+        signal_premium : LTP from runner.js at time of signal
+        fill_price     : actual ask-based VWAP fill from paper_broker.buy()
 
-        logger.info(f"SELL FILL: ₹{fill:.2f}")
-        return {"fill_price": fill}
-
-
-# ── Singleton ──────────────────────────────────────────────────────────────────
-paper_broker = PaperBroker()
+        Returns:
+            {
+                signal_premium : Decimal
+                fill_price     : Decimal
+                slippage_rs    : Decimal  (positive = paid more than signal)
+                slippage_pct   : Decimal
+            }
+        """
+        signal_premium = D(str(signal_premium))
+        fill_price     = D(str(fill_price))
+        slippage_rs    = fill_price - signal_premium
+        slippage_pct   = (
+            (slippage_rs / signal_premium * D("100"))
+            if signal_premium > D("0") else D("0")
+        )
+        return {
+            "signal_premium": signal_premium,
+            "fill_price"    : fill_price,
+            "slippage_rs"   : slippage_rs,
+            "slippage_pct"  : slippage_pct,
+        }
