@@ -1,453 +1,385 @@
-# python/engine.py
-# Main paper trading engine loop
-# Reads signals from latest_signal.json (written by runner.js)
-# Fetches bid/ask depth from Upstox
-# Simulates fills, tracks positions, sends Telegram alerts
-# Writes to trade journal
+"""
+engine.py
+─────────
+Main strategy engine. Runs two loops:
+  - Signal loop: every 60 seconds
+  - Monitoring loop: every 15 seconds (once in position)
 
-import sys
+Trade rules:
+  - Max 2 trades per day
+  - No entry after 3:00 PM IST
+  - Trade 1: MTM ₹1,100 → immediate full exit + stop day
+  - Trade 2: 3-stage trail (Stage1=lock 1100, Stage2=lock recovery, Exit=target/EOD)
+  - Trade 1 EOD: 15:15 IST
+  - Trade 2 EOD: 14:45 IST (Q2 confirmed)
+"""
+
 import time
-from datetime import datetime, date
-from decimal import Decimal
+import logging
+from datetime import datetime
+import pytz
 
-import signals as sig_module
-import instruments
-import journal
-from config import Config
-from market_data import MarketData, MarketDepthError
-from paper_broker import PaperBroker, InsufficientLiquidity, SpreadTooWide
-from risk import Position
-from telegram_paper import TelegramPaper
+from config import (
+    STARTING_CAPITAL, MAX_TRADES_PER_DAY,
+    BLOCK_REPEAT_SIGNAL, ALLOW_REENTRY
+)
+from signals      import read_latest_signal, clear_signal_file
+from instruments  import get_instrument_key, get_lot_size, get_atm_strike
+from market_data  import get_market_depth, get_nifty_spot, get_vix, get_option_chain, get_atm_delta, get_oi_levels
+from paper_broker import paper_broker
+from risk         import risk_manager
+from cost_model   import cost_model
+from telegram_paper import telegram
+from journal      import journal
 
-D = Decimal
+logger   = logging.getLogger(__name__)
+IST      = pytz.timezone("Asia/Kolkata")
 
-
-def _ist_now() -> datetime:
-    return datetime.now(Config.IST)
-
-
-def _ist_time_str() -> str:
-    return _ist_now().strftime("%I:%M:%S %p")
-
-
-def _is_entry_allowed(ist: datetime) -> bool:
-    """Returns True if current time is within entry window (09:15–15:00)."""
-    t = ist.hour * 100 + ist.minute
-    return 915 <= t < (Config.LAST_ENTRY_HH * 100 + Config.LAST_ENTRY_MM)
+SIGNAL_LOOP_SEC  = 60
+MONITOR_LOOP_SEC = 15
 
 
-def _is_market_open(ist: datetime) -> bool:
-    """Returns True if current time is within trading session (09:15–15:15)."""
-    t = ist.hour * 100 + ist.minute
-    return 915 <= t < (Config.SQUARE_OFF_HH * 100 + Config.SQUARE_OFF_MM)
-
-
-def _is_eod(ist: datetime) -> bool:
-    """Returns True at or after 15:15 IST."""
-    t = ist.hour * 100 + ist.minute
-    return t >= (Config.SQUARE_OFF_HH * 100 + Config.SQUARE_OFF_MM)
-
-
-class PaperEngine:
+class StrategyEngine:
 
     def __init__(self):
-        Config.validate()
+        self.virtual_capital      = STARTING_CAPITAL
+        self.trade_count          = 0
+        self.stop_day             = False
 
-        self.tg          = TelegramPaper()
-        self.md          = MarketData(Config.ANALYTICS_TOKEN)
-        self.broker      = PaperBroker()
+        # Active position
+        self.position             = None      # dict when in trade
 
-        # Session state
-        self.session_num : int            = journal.get_session_number()
-        self.position    : Position | None = None
-        self.daily_trades: int            = 0
-        self.last_signal_id: str | None   = None
-        self.last_exit_signal_id: str | None = None   # for BLOCK_REPEAT_SIGNAL
-        self.trail_activated_at: str      = ""
+        # Trade 1 stats (passed to Trade 2 recovery calc)
+        self.t1_gross_loss_rs     = 0.0
+        self.t1_charges_rs        = 0.0
+        self.t1_slippage_rs       = 0.0
 
-        # Running capital from journal (cumulative across all sessions)
-        self.running_capital: Decimal = journal.get_running_capital()
+        # Trade 2 state
+        self.t2_recovery_rs       = 0.0
+        self.t2_stage1_locked     = False
+        self.t2_stage2_locked     = False
+        self.t2_target_price      = 0.0
+        self.t2_target_pct        = 0.0
+        self.t2_case_label        = "A"
 
-        print(
-            f"🐍 Paper Engine started — "
-            f"Session #{self.session_num} | "
-            f"Capital ₹{float(self.running_capital):,.2f} | "
-            f"Block Repeat: {Config.BLOCK_REPEAT_SIGNAL} | "
-            f"Re-entry: {Config.ALLOW_REENTRY}"
+        # Repeat signal guard
+        self.last_signal_key      = None
+
+        # Day P&L accumulator
+        self.day_net_pnl          = 0.0
+
+        logger.info("StrategyEngine initialized.")
+
+    # ── Time Helper ───────────────────────────────────────────────────────────
+    @staticmethod
+    def _ist_time_str() -> str:
+        return datetime.now(IST).strftime("%H:%M")
+
+    @staticmethod
+    def _ist_time_hhmm() -> str:
+        return datetime.now(IST).strftime("%H:%M")
+
+    # ── Entry ──────────────────────────────────────────────────────────────────
+    def _attempt_entry(self, signal: dict):
+        t = self._ist_time_str()
+        if not risk_manager.is_entry_allowed(t):
+            logger.info("No entry after 3:00 PM. Skipping.")
+            return
+
+        if self.trade_count >= MAX_TRADES_PER_DAY:
+            logger.info("Max trades reached. Skipping signal.")
+            return
+
+        if self.stop_day:
+            logger.info("Day stopped. No new entries.")
+            return
+
+        # Repeat signal guard
+        sig_key = f"{signal['strike']}{signal['direction']}{signal['expiry']}"
+        if BLOCK_REPEAT_SIGNAL and sig_key == self.last_signal_key:
+            logger.info(f"Repeat signal blocked: {sig_key}")
+            return
+
+        # Allow reentry guard (Trade 2 from same signal as Trade 1)
+        if self.trade_count == 1 and not ALLOW_REENTRY:
+            if sig_key == self.last_signal_key:
+                logger.info("Re-entry blocked (ALLOW_REENTRY=NO).")
+                return
+
+        # Resolve instrument
+        ikey = get_instrument_key(signal["strike"], signal["direction"], signal["expiry"])
+        if not ikey:
+            logger.warning("Could not resolve instrument key. Skipping.")
+            return
+
+        lot_size = get_lot_size(ikey)
+        qty      = lot_size
+
+        # Fetch depth
+        depth = get_market_depth(ikey)
+        if not depth:
+            logger.warning("No depth data. Will retry next tick.")
+            return
+
+        # Simulate BUY fill
+        fill_result = paper_broker.simulate_buy(depth, qty)
+        if fill_result is None:
+            logger.warning("InsufficientLiquidity on BUY. Will retry.")
+            return
+        if fill_result.get("rejected"):
+            logger.warning(f"BUY rejected: spread too wide. Will retry.")
+            return
+
+        entry_fill    = fill_result["fill_price"]
+        signal_prem   = float(signal["premium"])
+        slippage_rs   = abs(entry_fill - signal_prem) * qty
+        entry_time    = self._ist_time_str()
+
+        # Supplementary market data
+        spot  = get_nifty_spot() or 0.0
+        chain = get_option_chain(signal["expiry"])
+        atm   = get_atm_strike(spot)
+        delta = get_atm_delta(chain, atm, signal["direction"])
+        oi_levels = get_oi_levels(chain)
+
+        # Trade 1
+        if self.trade_count == 0:
+            levels = risk_manager.calc_trade1_levels(entry_fill, qty)
+            self.position = {
+                "trade_no":       1,
+                "ikey":           ikey,
+                "signal":         signal,
+                "entry_fill":     entry_fill,
+                "signal_prem":    signal_prem,
+                "qty":            qty,
+                "lot_size":       lot_size,
+                "sl_price":       levels["sl_price"],
+                "target_price":   levels["target_price"],
+                "slippage_rs":    slippage_rs,
+                "entry_time":     entry_time
+            }
+            self.trade_count     += 1
+            self.last_signal_key  = sig_key
+            clear_signal_file()
+            telegram.alert_trade1_entry(
+                signal, entry_fill, lot_size,
+                levels["sl_price"], levels["target_price"],
+                delta, oi_levels, spot
+            )
+            logger.info(f"Trade 1 entered at ₹{entry_fill:.2f}")
+
+        # Trade 2
+        elif self.trade_count == 1:
+            # Calculate recovery amount
+            t2_charges_est = cost_model.get_round_trip_charges(
+                qty, entry_fill, entry_fill, ikey
+            )
+            self.t2_recovery_rs = risk_manager.calculate_recovery_amount(
+                self.t1_gross_loss_rs,
+                self.t1_charges_rs,
+                self.t1_slippage_rs,
+                t2_charges_est,
+                slippage_rs
+            )
+
+            # Select target (Case A or B)
+            tgt_pct, tgt_price, case = risk_manager.select_trade2_target(
+                entry_fill, qty, self.t2_recovery_rs
+            )
+            self.t2_target_price = tgt_price
+            self.t2_target_pct   = tgt_pct
+            self.t2_case_label   = case
+
+            sl_price = round(entry_fill * (1 - 0.15), 2)
+
+            self.position = {
+                "trade_no":       2,
+                "ikey":           ikey,
+                "signal":         signal,
+                "entry_fill":     entry_fill,
+                "signal_prem":    signal_prem,
+                "qty":            qty,
+                "lot_size":       lot_size,
+                "sl_price":       sl_price,
+                "target_price":   tgt_price,
+                "slippage_rs":    slippage_rs,
+                "entry_time":     entry_time
+            }
+            self.t2_stage1_locked = False
+            self.t2_stage2_locked = False
+            self.trade_count     += 1
+            self.last_signal_key  = sig_key
+            clear_signal_file()
+            telegram.alert_trade2_entry(
+                signal, entry_fill, lot_size,
+                sl_price, tgt_price, tgt_pct,
+                case, self.t2_recovery_rs,
+                delta, spot
+            )
+            logger.info(f"Trade 2 entered at ₹{entry_fill:.2f} | Case {case} | Recovery ₹{self.t2_recovery_rs:.2f}")
+
+    # ── Exit ───────────────────────────────────────────────────────────────────
+    def _execute_exit(self, ltp: float, reason: str):
+        pos    = self.position
+        ikey   = pos["ikey"]
+        qty    = pos["qty"]
+
+        depth  = get_market_depth(ikey)
+        if depth:
+            sell_result = paper_broker.simulate_sell(depth, qty)
+            exit_fill   = sell_result["fill_price"] if sell_result else ltp
+        else:
+            exit_fill = ltp
+
+        exit_time = self._ist_time_str()
+        charges   = cost_model.get_round_trip_charges(
+            qty, pos["entry_fill"], exit_fill, ikey
+        )
+        gross_pnl = round((exit_fill - pos["entry_fill"]) * qty, 2)
+        net_pnl   = round(gross_pnl - charges - pos["slippage_rs"], 2)
+
+        self.day_net_pnl      += net_pnl
+        self.virtual_capital  += net_pnl
+
+        journal.log_trade(
+            trade_no       = pos["trade_no"],
+            direction      = pos["signal"]["direction"],
+            strike         = pos["signal"]["strike"],
+            expiry         = pos["signal"]["expiry"],
+            lot_size       = pos["lot_size"],
+            signal_premium = pos["signal_prem"],
+            entry_fill     = pos["entry_fill"],
+            exit_fill      = exit_fill,
+            qty            = qty,
+            charges        = charges,
+            slippage_rs    = pos["slippage_rs"],
+            exit_reason    = reason,
+            entry_time     = pos["entry_time"],
+            exit_time      = exit_time,
+            recovery_target = self.t2_recovery_rs if pos["trade_no"] == 2 else 0.0
         )
 
-    # ── Entry gate checks ──────────────────────────────────────────
+        # Trade 1 → pass stats to Trade 2
+        if pos["trade_no"] == 1:
+            if gross_pnl < 0:
+                self.t1_gross_loss_rs = abs(gross_pnl)
+            self.t1_charges_rs  = charges
+            self.t1_slippage_rs = pos["slippage_rs"]
 
-    def _can_enter(self) -> tuple[bool, str]:
-        """Returns (True, '') or (False, reason_string)."""
-
-        if self.position is not None:
-            return False, "Position already open"
-
-        if self.daily_trades >= Config.MAX_TRADES_DAY:
-            return False, f"Max trades ({Config.MAX_TRADES_DAY}) reached today"
-
-        daily_pnl = journal.get_daily_pnl()
-        if daily_pnl <= -Config.MAX_DAILY_LOSS:
-            return False, f"Daily loss limit ₹{Config.MAX_DAILY_LOSS} hit"
-
-        if not _is_entry_allowed(_ist_now()):
-            return False, "Past last entry time (3:00 PM)"
-
-        return True, ""
-
-    # ── Signal handling ───────────────────────────────────────────
-
-    def _process_signal(self, signal: dict) -> bool:
-        """
-        Attempts to enter a paper trade on the given signal.
-        Returns True if entry successful, False otherwise.
-        """
-        can, reason = self._can_enter()
-        if not can:
-            print(f"⛔ Entry blocked: {reason}")
-            return False
-
-        # BLOCK_REPEAT_SIGNAL check
-        if Config.BLOCK_REPEAT_SIGNAL:
-            sig_key = (
-                f"{signal['atm_strike']}_{signal['direction']}"
+            telegram.alert_trade1_exit(
+                exit_fill, pos["entry_fill"], qty, reason,
+                charges, net_pnl, pos["slippage_rs"]
             )
-            if sig_key == self.last_exit_signal_id:
-                print(
-                    f"⛔ Repeat signal blocked: {sig_key} "
-                    f"(BLOCK_REPEAT_SIGNAL=YES)"
-                )
-                return False
+            # Stop day if NOT SL (SL allows Trade 2)
+            if reason != "SL":
+                self.stop_day = True
 
-        # ALLOW_REENTRY check
-        if not Config.ALLOW_REENTRY and self.last_signal_id is not None:
-            if signal["signal_id"] == self.last_signal_id:
-                print(
-                    f"⛔ Re-entry blocked on signal_id {signal['signal_id']} "
-                    f"(ALLOW_REENTRY=NO)"
-                )
-                return False
-
-        # Resolve Upstox instrument key
-        try:
-            contract = instruments.resolve_instrument(
-                strike      = signal["atm_strike"],
-                option_type = signal["direction"],
-                expiry      = signal["expiry"] or "",
-                token       = Config.ANALYTICS_TOKEN,
+        elif pos["trade_no"] == 2:
+            telegram.alert_trade2_exit(
+                exit_fill, pos["entry_fill"], qty, reason,
+                charges, net_pnl, pos["slippage_rs"],
+                self.t2_recovery_rs, self.day_net_pnl
             )
-            print(
-                f"🔑 Instrument: {contract['instrument_key']} | "
-                f"Lot: {contract['lot_size']} | "
-                f"Qty: {contract['quantity']}"
+            self.stop_day = True
+
+        self.position = None
+        logger.info(f"Trade {pos['trade_no']} exit: {reason} | net=₹{net_pnl:.2f}")
+
+    # ── Monitoring Loop ────────────────────────────────────────────────────────
+    def _monitor_position(self):
+        pos    = self.position
+        ikey   = pos["ikey"]
+        qty    = pos["qty"]
+
+        depth  = get_market_depth(ikey)
+        if not depth:
+            logger.warning("No depth in monitor loop. Waiting.")
+            return
+
+        ltp = depth.get("ltp", pos["entry_fill"])
+        t   = self._ist_time_str()
+
+        if pos["trade_no"] == 1:
+            reason = risk_manager.check_trade1_exit(
+                ltp, pos["entry_fill"], qty,
+                pos["sl_price"], pos["target_price"], t
             )
-        except Exception as e:
-            print(f"⚠️  Instrument resolve failed: {e}")
-            return False
+            if reason:
+                self._execute_exit(ltp, reason)
 
-        # Fetch market depth
-        try:
-            depth = self.md.get_depth(contract["instrument_key"])
-            print(
-                f"📊 Depth: Bid ₹{float(depth['bids'][0][0]):,.2f} | "
-                f"Ask ₹{float(depth['asks'][0][0]):,.2f} | "
-                f"LTP ₹{float(depth['ltp']):,.2f}"
-            )
-        except MarketDepthError as e:
-            print(f"⚠️  Market depth failed: {e}")
-            return False
-
-        # Simulate fill
-        try:
-            fill = self.broker.buy(depth, contract["quantity"])
-            print(
-                f"✅ Fill: ₹{float(fill['average_price']):,.2f} | "
-                f"Levels: {fill['slippage_levels']}"
-            )
-        except SpreadTooWide as e:
-            print(f"⚠️  Entry rejected — spread too wide: {e}")
-            return False
-        except InsufficientLiquidity as e:
-            print(f"⚠️  Entry rejected — insufficient depth: {e}")
-            return False
-
-        slippage = self.broker.slippage(
-            signal["entry_premium"],
-            fill["average_price"],
-        )
-
-        # Create position
-        self.position = Position(
-            symbol         = contract["trading_symbol"],
-            instrument_key = contract["instrument_key"],
-            direction      = signal["direction"],
-            atm_strike     = signal["atm_strike"],
-            expiry         = contract["expiry"],
-            lot_size       = contract["lot_size"],
-            quantity       = contract["quantity"],
-            entry_price    = fill["average_price"],
-            signal_premium = signal["entry_premium"],
-            entry_spot     = signal["entry_spot"],
-            entry_delta    = signal["entry_delta"],
-            entry_time     = _ist_time_str(),
-            signal_name    = signal["signal_name"],
-            confidence     = signal["confidence"],
-            total_score    = signal["total_score"],
-        )
-
-        self.last_signal_id    = signal["signal_id"]
-        self.trail_activated_at = ""
-        self.daily_trades      += 1
-
-        print(
-            f"📈 Position opened: {self.position.atm_strike} "
-            f"{self.position.direction} | "
-            f"Entry ₹{float(self.position.entry_price):,.2f} | "
-            f"SL ₹{float(self.position.initial_sl):,.2f} | "
-            f"Target ₹{float(self.position.target):,.2f}"
-        )
-
-        # Send entry alert
-        self.tg.entry_filled(signal, self.position, fill, slippage)
-
-        # Send max trades alert if limit hit
-        if self.daily_trades >= Config.MAX_TRADES_DAY:
-            self.tg.max_trades_hit(self.daily_trades)
-
-        return True
-
-    # ── Position monitoring ───────────────────────────────────────
-
-    def _monitor_position(self, force_exit: bool = False) -> bool:
-        """
-        Fetches current bid and evaluates position.
-        Returns True if position was closed, False if still open.
-        """
-        if self.position is None:
-            return False
-
-        # Fetch current depth
-        try:
-            depth = self.md.get_depth(self.position.instrument_key)
-        except MarketDepthError as e:
-            print(f"⚠️  Depth fetch failed during monitoring: {e}")
-            return False
-
-        executable_bid = depth["bids"][0][0]
-
-        print(self.position.summary(executable_bid))
-
-        result = self.position.evaluate(executable_bid, force_exit)
-
-        if result == "TRAIL_ACTIVATED":
-            self.trail_activated_at = _ist_time_str()
-            print(
-                f"🟡 Trail activated! MTM ₹{float(self.position.mtm(executable_bid)):+,.2f} "
-                f"| New SL ₹{float(self.position.current_sl):,.2f}"
-            )
-            self.tg.trail_activated(self.position, executable_bid)
-            return False   # Position still open
-
-        if result in ("TARGET", "INITIAL_SL", "TRAIL_SL", "EOD_EXIT"):
-            # Execute simulated exit
-            try:
-                exit_fill = self.broker.sell(depth, self.position.quantity)
-                exit_price = exit_fill["average_price"]
-            except InsufficientLiquidity as e:
-                print(f"⚠️  Exit depth insufficient — retrying next tick: {e}")
-                return False   # Retry — do NOT invent a fill
-
-            # Calculate gross P&L
-            gross_pnl = self.position.mtm(exit_price)
-            self.running_capital += gross_pnl
-
-            exit_time = _ist_time_str()
-
-            print(
-                f"{'🟢' if gross_pnl >= D('0') else '🔴'} "
-                f"Exited: {result} | "
-                f"Exit ₹{float(exit_price):,.2f} | "
-                f"P&L ₹{float(gross_pnl):+,.2f}"
+        elif pos["trade_no"] == 2:
+            result = risk_manager.check_trade2_stages(
+                current_ltp    = ltp,
+                entry_fill     = pos["entry_fill"],
+                qty            = qty,
+                current_sl     = pos["sl_price"],
+                target_price   = self.t2_target_price,
+                recovery_rs    = self.t2_recovery_rs,
+                current_time_str = t,
+                stage1_locked  = self.t2_stage1_locked,
+                stage2_locked  = self.t2_stage2_locked
             )
 
-            # Send exit alert
-            self.tg.exited(self.position, exit_price, exit_fill, result)
+            # Update SL in position dict
+            if result["new_sl"] != pos["sl_price"]:
+                pos["sl_price"] = result["new_sl"]
 
-            # Log to journal
-            journal.log_trade(
-                position          = self.position,
-                exit_price        = exit_price,
-                exit_fill         = exit_fill,
-                exit_reason       = result,
-                exit_time         = exit_time,
-                running_capital   = self.running_capital,
-                signal            = {
-                    "vix"              : self.position.signal_name,
-                    "support_strike"   : "",
-                    "resistance_strike": "",
-                },
-                trail_activated_at = self.trail_activated_at,
-            )
+            # Persist stage locks
+            self.t2_stage1_locked = result["stage1_locked"]
+            self.t2_stage2_locked = result["stage2_locked"]
 
-            # Set last exit signal key for BLOCK_REPEAT_SIGNAL
-            self.last_exit_signal_id = (
-                f"{self.position.atm_strike}_{self.position.direction}"
-            )
+            # Send trail alert if stage just triggered
+            current_mtm = (ltp - pos["entry_fill"]) * qty
+            if result["stage_triggered"] == "STAGE_1":
+                telegram.alert_trade2_stage("STAGE_1", result["new_sl"], current_mtm)
+            elif result["stage_triggered"] == "STAGE_2":
+                telegram.alert_trade2_stage("STAGE_2", result["new_sl"], current_mtm, self.t2_recovery_rs)
 
-            self.position = None
-            return True
+            if result["exit_reason"]:
+                self._execute_exit(ltp, result["exit_reason"])
 
-        return False   # HOLD
-
-    # ── Main run loop ─────────────────────────────────────────────
-
+    # ── Main Run Loop ──────────────────────────────────────────────────────────
     def run(self):
-        """
-        Main loop:
-        - Waits for market open
-        - Checks for new signals every LOOP_INTERVAL_S seconds
-        - Monitors open position every MONITOR_INTERVAL_S seconds
-        - Sends EOD summary and exits cleanly at 15:15 IST
-        """
-        print("🐍 Waiting for market to open (09:15 AM IST)...")
+        logger.info("Engine started.")
 
-        # Wait for market open
+        # Session start alert
+        vix = get_vix()
+        telegram.alert_session_start(journal.get_session_no(), self.virtual_capital, vix)
+
+        trade_entered_today = False
+
         while True:
-            ist = _ist_now()
-            if ist.weekday() >= 5:
-                print("🕐 Weekend — paper engine exiting.")
-                sys.exit(0)
-            if _is_market_open(ist):
+            t = self._ist_time_str()
+
+            # Hard stop after all exits are done past 15:30
+            if t >= "15:30" and not self.position:
                 break
-            if _is_eod(ist):
-                print("🕐 Market already closed — paper engine exiting.")
-                sys.exit(0)
-            time.sleep(15)
 
-        # Send started alert
-        self.tg.started(
-            block_repeat   = Config.BLOCK_REPEAT_SIGNAL,
-            allow_reentry  = Config.ALLOW_REENTRY,
-            session_number = self.session_num,
-        )
-
-        print(
-            f"🟢 Paper Engine active — "
-            f"Session #{self.session_num} | "
-            f"{_ist_time_str()}"
-        )
-
-        # ── Main trading loop ─────────────────────────────────────
-        while True:
-            ist = _ist_now()
-
-            # ── EOD check ─────────────────────────────────────────
-            if _is_eod(ist):
-                print("🏁 15:15 IST — EOD square-off.")
-
-                # Force-exit any open position
-                if self.position is not None:
-                    print("⏰ Forcing EOD exit on open position...")
-                    self._monitor_position(force_exit=True)
-
-                # Send EOD summary
-                daily_trades = journal.get_daily_trades()
-                self.tg.eod_summary(
-                    session_number  = self.session_num,
-                    trades          = daily_trades,
-                    running_capital = self.running_capital,
-                )
-
-                # Check 30-session milestone
-                self._check_30_session_report()
-
-                # Check weekly summary (Fridays only)
-                self._check_weekly_summary()
-
-                # Clean shutdown
-                self.tg.stopped()
-                print("✅ Paper Engine shutdown complete.")
-                sys.exit(0)
-
-            # ── Active position → monitor more frequently ─────────
-            if self.position is not None:
+            if self.position:
+                # Monitoring loop — 15 second interval
                 self._monitor_position()
-                time.sleep(Config.MONITOR_INTERVAL_S)
-                continue
+                time.sleep(MONITOR_LOOP_SEC)
 
-            # ── No position → check for new signal ───────────────
-            signal = sig_module.get_signal(self.last_signal_id)
-
-            if signal is not None:
-                print(
-                    f"📨 New signal: {signal['signal_name']} | "
-                    f"Score {signal['total_score']} | "
-                    f"{signal['atm_strike']} {signal['direction']} | "
-                    f"Premium ₹{float(signal['entry_premium']):,.2f}"
-                )
-                self._process_signal(signal)
             else:
-                print(
-                    f"📭 No new signal | Trades: {self.daily_trades} | "
-                    f"{_ist_time_str()}"
-                )
+                if not self.stop_day:
+                    # Signal loop — 60 second interval
+                    signal = read_latest_signal()
+                    if signal:
+                        self._attempt_entry(signal)
+                time.sleep(SIGNAL_LOOP_SEC)
 
-            time.sleep(Config.LOOP_INTERVAL_S)
+        # ── EOD cleanup ───────────────────────────────────────────────────────
+        if not trade_entered_today and self.trade_count == 0:
+            telegram.alert_no_trade()
 
-    # ── Milestone reports ─────────────────────────────────────────
+        # Friday EOD — send weekly stats + CSV
+        if journal.is_friday_eod():
+            stats = journal.get_weekly_stats()
+            telegram.alert_friday_report(stats, journal_path="python/data/trade_journal.csv")
 
-    def _check_weekly_summary(self):
-        stats = journal.get_weekly_stats()
-        if stats is None or not stats:
-            return
-        self.tg._send(self._format_stats_message(stats, "WEEKLY SUMMARY"))
+        # 30-session milestone
+        if journal.is_30th_session():
+            stats = journal.get_30_session_stats()
+            telegram.alert_30_session_report(stats, journal_path="python/data/trade_journal.csv")
 
-    def _check_30_session_report(self):
-        if self.session_num < 30:
-            return
-        stats = journal.get_session_stats(30)
-        if not stats:
-            return
-        capital_final = self.running_capital
-        capital_return = (
-            (capital_final - Config.STARTING_CAPITAL)
-            / Config.STARTING_CAPITAL * D("100")
-        )
-        self.tg._send(
-            f"🏆 <b>Ravikiran PAPER TRADING BOT — 30-SESSION REPORT</b>\n"
-            f"🧪 PAPER TRADING\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"Sessions      : {stats['sessions']}\n"
-            f"Total Trades  : {stats['total_trades']}\n"
-            f"Win Rate      : {stats['win_rate']:.1f}%\n"
-            f"Gross P&L     : ₹{float(stats['gross_pnl']):+,.2f}\n"
-            f"Max Drawdown  : ₹{float(stats['max_drawdown']):,.2f}\n"
-            f"Best Trade    : ₹{float(stats['best_trade']):+,.2f}\n"
-            f"Worst Trade   : ₹{float(stats['worst_trade']):+,.2f}\n"
-            f"Avg Win       : ₹{float(stats['avg_win']):+,.2f}\n"
-            f"Avg Loss      : ₹{float(stats['avg_loss']):+,.2f}\n"
-            f"Avg R:R       : {float(stats['avg_rr']):.2f}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"Capital Start : ₹{float(Config.STARTING_CAPITAL):,.0f}\n"
-            f"Capital Final : ₹{float(capital_final):,.2f}\n"
-            f"Total Return  : {float(capital_return):+.2f}%\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"📌 Review performance before LIVE decision\n"
-            f"⏰ {self.tg._now()}"
-        )
-
-    def _format_stats_message(self, stats: dict, title: str) -> str:
-        return (
-            f"📊 <b>Ravikiran PAPER TRADING BOT — {title}</b>\n"
-            f"🧪 PAPER TRADING\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"Sessions      : {stats.get('sessions', 0)}\n"
-            f"Total Trades  : {stats.get('total_trades', 0)}\n"
-            f"Win Rate      : {stats.get('win_rate', 0):.1f}%\n"
-            f"Gross P&L     : ₹{float(stats.get('gross_pnl', 0)):+,.2f}\n"
-            f"Max Drawdown  : ₹{float(stats.get('max_drawdown', 0)):,.2f}\n"
-            f"Avg R:R       : {float(stats.get('avg_rr', 0)):.2f}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"⏰ {self.tg._now()}"
-        )
+        logger.info(f"Engine stopped. Day Net P&L: ₹{self.day_net_pnl:.2f} | Capital: ₹{self.virtual_capital:.2f}")
