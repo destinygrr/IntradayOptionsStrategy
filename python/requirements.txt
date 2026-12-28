@@ -1,0 +1,5 @@
+requests==2.32.3
+python-dotenv==1.0.1
+tzdata==2024.2
+protobuf>=4.25.1
+websocket-client>=1.7.0
