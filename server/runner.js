@@ -29,6 +29,9 @@ const MAX_TRADES_DAY   = 2;                // FIXED: only Trade 1 + Trade 2
 const TRADE2_EXIT_HHMM = 1445;             // 02:45 PM IST forced exit for Trade 2
 const TRADE2_TARGET_CHOICES = [0.25, 0.30, 0.35, 0.40];
 const SIGNAL_ONLY_MODE = (process.env.SIGNAL_ONLY_MODE || '').toLowerCase() === 'true';
+const EXPIRY_DAY_ENTRY_HHMM = 930;          // expiry day: no entries before 09:30 AM
+const ENTRY_START_HHMM      = 930;          // every day: no entries before 09:30 AM
+const UPSTOX_CONTRACT_URL = 'https://api.upstox.com/v2/option/contract';
 
 // Trade 2 extended target from workflow dropdown (default 0.40)
 const TRADE2_TARGET_PCT = (() => {
@@ -38,6 +41,80 @@ const TRADE2_TARGET_PCT = (() => {
   const rounded = Math.round(val * 100) / 100;
   return TRADE2_TARGET_CHOICES.includes(rounded) ? rounded : 0.40;
 })();
+
+// ─── Expiry calendar (cached per IST day) ────────────────────────────────────
+let expiryCache = { date: null, info: null, failedAt: 0 };
+
+function getISTDateStr() {
+  const d = getISTDate();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function fetchUpstoxJson(urlStr, token) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = https.request({
+      hostname: u.hostname,
+      path: u.pathname + u.search,
+      method: 'GET',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/json',
+      },
+    }, (res) => {
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(data);
+          if (res.statusCode >= 200 && res.statusCode < 300 && parsed.status === 'success') {
+            resolve(parsed);
+          } else {
+            reject(new Error(parsed?.errors?.[0]?.message || `HTTP ${res.statusCode}`));
+          }
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function getExpiryInfo() {
+  const today = getISTDateStr();
+  if (expiryCache.date === today && expiryCache.info) return expiryCache.info;
+  if (expiryCache.date === today && Date.now() - expiryCache.failedAt < 60000) return null;
+  const token = process.env.UPSTOX_ACCESS_TOKEN || process.env.UPSTOX_ANALYTICS_TOKEN;
+  if (!token) return null;
+  try {
+    const url = `${UPSTOX_CONTRACT_URL}?instrument_key=${encodeURIComponent('NSE_INDEX|Nifty 50')}`;
+    const res = await fetchUpstoxJson(url, token);
+    const expiries = [...new Set((res.data || []).map(c => c.expiry).filter(Boolean))].sort();
+    const future = expiries.filter(e => e >= today);
+    const after  = expiries.filter(e => e > today);
+    const info = {
+      today,
+      isExpiryDay: future.length > 0 && future[0] === today,
+      nearestExpiry: future[0] || null,
+      nextExpiry: after[0] || null,
+    };
+    expiryCache = { date: today, info, failedAt: 0 };
+    console.log(
+      `📅 Expiry calendar: today=${today} | nearest=${info.nearestExpiry} | ` +
+      `next=${info.nextExpiry} | expiryDay=${info.isExpiryDay}`
+    );
+    return info;
+  } catch (e) {
+    expiryCache = { date: today, info: null, failedAt: Date.now() };
+    console.error('⚠️  Expiry calendar fetch failed:', e.message);
+    return null;
+  }
+}
 
 // ─── Active trade state (in-memory) ──────────────────────────────────────────
 let activeSignal = null;
@@ -157,7 +234,7 @@ function writeSignalJSON(signal, active, optionChain) {
       confidence       : signal.confidence,
       total_score      : signal.totalScore,
       rule_results     : signal.ruleResults || [],
-      expiry           : signal.marketSnapshot?.expiry || null,
+      expiry           : active.expiry || signal.marketSnapshot?.expiry || null,
       vix              : signal.marketSnapshot?.vix?.value || null,
       support_strike   : supportStrike,
       resistance_strike: resistanceStrike,
@@ -263,6 +340,7 @@ Score      : ${scoreSign} / 10
 ━━━━━━━━━━━━━━━━━━━━━━━
 Spot Price : ₹${Number(spot).toLocaleString('en-IN')}
 Strike     : ${atmStrike} ${optType} (ATM)
+Expiry     : ${active.expiry || 'N/A'}
 Premium    : ₹${premium}  │  1 Lot Cost: ₹${lotCost}
 Delta      : ${delta.toFixed(3)} (live from Upstox)
 ━━━━━━━━━━━━━━━━━━━━━━━
@@ -615,6 +693,14 @@ async function main() {
         clearSignalJSON();
         break;
       } else {
+        // No entries before 09:30 AM (all days). Expiry day: buy next week expiry.
+        const expiryInfo = await getExpiryInfo();
+        const isExpiryDay = Boolean(expiryInfo && expiryInfo.isExpiryDay);
+        if (getISTTimeNum() < ENTRY_START_HHMM) {
+          console.log('⏳ Entries start at 09:30 AM. Watching...');
+        } else if (isExpiryDay && !expiryInfo.nextExpiry) {
+          console.log('⚠️  Expiry day — next-week expiry not found. Entry skipped.');
+        } else {
         const signal   = signalEngine.generateSignal(optionChain, vixData, 'Nifty 50');
         const absScore = Math.abs(signal.totalScore);
         console.log(`🧠 Score: ${signal.totalScore} | Signal: ${signal.signal}`);
@@ -659,6 +745,9 @@ async function main() {
               tradeNo,
               direction    : optType,
               atmStrike,
+              expiry       : isExpiryDay
+                ? expiryInfo.nextExpiry
+                : (signal.marketSnapshot?.expiry || null),
               entryPremium,
               entrySpot    : spotPrice,
               entryDelta,
@@ -698,6 +787,7 @@ async function main() {
             });
             console.log('✅ Entry alert sent!');
           }
+        }
         }
       }
     } catch (err) {
