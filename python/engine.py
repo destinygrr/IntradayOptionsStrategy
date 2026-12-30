@@ -39,7 +39,11 @@ def _ist_time_str() -> str:
 
 def _is_entry_allowed(ist: datetime) -> bool:
     t = ist.hour * 100 + ist.minute
-    return 915 <= t < (Config.LAST_ENTRY_HH * 100 + Config.LAST_ENTRY_MM)
+    return (
+        (Config.ENTRY_START_HH * 100 + Config.ENTRY_START_MM)
+        <= t
+        < (Config.LAST_ENTRY_HH * 100 + Config.LAST_ENTRY_MM)
+    )
 
 
 def _is_market_open(ist: datetime) -> bool:
@@ -69,6 +73,10 @@ class PaperEngine:
         self.feed.start()
         self._fallback_active: dict[str, bool] = {}
         self._last_summary_at: float = 0.0
+
+        # Expiry calendar (cached per day) — expiry day: next-week expiry, 09:30 entry
+        self._expiry_info: dict | None = None
+        self._expiry_error_at: float | None = None
 
         # Session state
         self.session_num   : int             = journal.get_session_number()
@@ -147,6 +155,32 @@ class PaperEngine:
             )
         return depth
 
+    # ── Expiry calendar ───────────────────────────────────────────
+
+    def _get_expiry_info(self, force: bool = False) -> dict | None:
+        """
+        Returns today's NIFTY expiry calendar status (cached per day).
+        On failure, retries at most once every 60 seconds.
+        """
+        if not force and self._expiry_info is not None:
+            return self._expiry_info
+        now_m = time.monotonic()
+        if (
+            not force
+            and self._expiry_error_at is not None
+            and now_m - self._expiry_error_at < 60
+        ):
+            return None
+        try:
+            info = instruments.get_expiry_info(Config.ANALYTICS_TOKEN)
+            self._expiry_info = info
+            self._expiry_error_at = None
+            return info
+        except Exception as e:
+            self._expiry_error_at = now_m
+            print(f"⚠️  Expiry calendar fetch failed: {e}")
+            return None
+
     # ── Entry gate ────────────────────────────────────────────────
 
     def _can_enter(self) -> tuple[bool, str]:
@@ -173,8 +207,22 @@ class PaperEngine:
             return False, f"Daily loss limit ₹{Config.MAX_DAILY_LOSS} hit"
 
         # Past last entry time
-        if not _is_entry_allowed(_ist_now()):
+        now = _ist_now()
+        if not _is_entry_allowed(now):
             return False, "Past last entry time (3:00 PM)"
+
+        # Expiry day: entries only after 09:30 AM (next-week expiry)
+        expiry_info = self._get_expiry_info()
+        if expiry_info and expiry_info.get("is_expiry_day"):
+            t = now.hour * 100 + now.minute
+            if t < (
+                Config.EXPIRY_DAY_ENTRY_HH * 100
+                + Config.EXPIRY_DAY_ENTRY_MM
+            ):
+                return (
+                    False,
+                    "Expiry day — entries start 09:30 AM (next week expiry)",
+                )
 
         return True, ""
 
@@ -201,12 +249,49 @@ class PaperEngine:
                 print("⛔ Re-entry blocked on same signal_id")
                 return False
 
+        # ── Expiry-day rule ───────────────────────────────────────
+        # On NIFTY expiry day, do not buy the expiring contract.
+        # Buy the NEXT-week expiry ATM strike, and only after 09:30 AM.
+        signal_expiry = signal["expiry"] or ""
+        expiry_info = self._get_expiry_info()
+        expiry_day = bool(expiry_info and expiry_info.get("is_expiry_day"))
+        if not expiry_day and signal_expiry:
+            try:
+                if (
+                    instruments._normalize_expiry(signal_expiry)
+                    == _ist_now().date().isoformat()
+                ):
+                    expiry_day = True
+            except ValueError:
+                pass
+        trade_expiry = signal_expiry
+        if expiry_day:
+            ist = _ist_now()
+            if ist.hour * 100 + ist.minute < (
+                Config.EXPIRY_DAY_ENTRY_HH * 100
+                + Config.EXPIRY_DAY_ENTRY_MM
+            ):
+                print("⛔ Entry blocked: expiry day — entries start 09:30 AM")
+                return False
+            expiry_info = self._get_expiry_info(force=expiry_info is None)
+            next_expiry = expiry_info.get("next_expiry") if expiry_info else None
+            if not next_expiry:
+                print(
+                    "⛔ Entry blocked: expiry day — next-week expiry not found"
+                )
+                return False
+            trade_expiry = next_expiry
+            print(
+                f"📅 Expiry day — using next-week expiry {trade_expiry} "
+                f"(ATM {signal['atm_strike']} {signal['direction']})"
+            )
+
         # Resolve Upstox instrument
         try:
             contract = instruments.resolve_instrument(
                 strike      = signal["atm_strike"],
                 option_type = signal["direction"],
-                expiry      = signal["expiry"] or "",
+                expiry      = trade_expiry,
                 token       = Config.ANALYTICS_TOKEN,
             )
             print(
@@ -341,13 +426,17 @@ class PaperEngine:
         # Pass trade number into signal dict for alert
         signal["trade_number_today"] = self.daily_trades
 
+        # Nifty sentiment: one call per trade (alert + log only, never blocks)
+        nifty_sent = self.tg.nifty_sentiment_safe()
+
         print(
             f"📈 Position opened (Trade #{self.daily_trades}): "
             f"{self.position.atm_strike} {self.position.direction} | "
             f"Entry ₹{float(self.position.entry_price):,.2f} | "
             f"SL ₹{float(self.position.initial_sl):,.2f} | "
             f"Target ₹{float(self.position.target):,.2f} "
-            f"({float(self.position.target_pct * 100):.0f}%)"
+            f"({float(self.position.target_pct * 100):.0f}%) | "
+            f"nifty={nifty_sent}"
         )
         if self.position.trade_no == 2:
             print(
@@ -362,7 +451,9 @@ class PaperEngine:
                 f"(₹{float(Config.TRAIL_MTM):,.0f} MTM → EXIT)"
             )
 
-        self.tg.entry_filled(signal, self.position, fill, slippage)
+        self.tg.entry_filled(
+            signal, self.position, fill, slippage, nifty_sent=nifty_sent
+        )
         return True
 
     # ── Position monitoring ───────────────────────────────────────
@@ -552,11 +643,33 @@ class PaperEngine:
                 sys.exit(0)
             time.sleep(15)
 
+        # Expiry-day mode (cached for the day; one API call)
+        expiry_info = self._get_expiry_info(force=True)
+        expiry_day = bool(expiry_info and expiry_info.get("is_expiry_day"))
+        trade_expiry = (
+            expiry_info.get("next_expiry") if expiry_day and expiry_info else None
+        )
+        if expiry_day:
+            print(
+                f"📅 Expiry day {expiry_info['today']} — entries only after "
+                f"09:30 AM | Next-week expiry: {trade_expiry or 'NOT FOUND'}"
+            )
+            if not trade_expiry:
+                print(
+                    "⚠️  Next-week expiry not found — entries stay blocked."
+                )
+            else:
+                print(
+                    "📅 Expiry day rule: buy next-week expiry ATM strike only."
+                )
+
         # Send started alert
         self.tg.started(
             block_repeat   = Config.BLOCK_REPEAT_SIGNAL,
             allow_reentry  = Config.ALLOW_REENTRY,
             session_number = self.session_num,
+            expiry_day     = expiry_day,
+            trade_expiry   = trade_expiry,
         )
 
         print(

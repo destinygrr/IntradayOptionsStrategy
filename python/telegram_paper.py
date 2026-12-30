@@ -9,6 +9,7 @@ from decimal import Decimal
 import requests
 
 from config import Config
+from nifty_sentiment import get_nifty_sentiment
 from risk import Position
 
 D = Decimal
@@ -104,7 +105,18 @@ class TelegramPaper:
         block_repeat   : bool,
         allow_reentry  : bool,
         session_number : int,
+        expiry_day     : bool = False,
+        trade_expiry   : str | None = None,
     ) -> bool:
+        expiry_block = (
+            "⏰ Entry Start   : 09:30 AM\n"
+        )
+        if expiry_day:
+            expiry_block = (
+                "📅 Expiry Day    : YES — next week expiry\n"
+                f"🎯 Trade Expiry  : {trade_expiry or 'N/A'}\n"
+                "⏰ Entry Start   : 09:30 AM\n"
+            )
         return self._send(
             f"🟢 <b>Ravikiran PAPER TRADING BOT — STARTED</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
@@ -135,11 +147,30 @@ class TelegramPaper:
             f"Block Repeat   : {'YES' if block_repeat else 'NO'}\n"
             f"Re-entry       : {'YES' if allow_reentry else 'NO'}\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"Entry Start    : 09:15 AM\n"
+            f"{expiry_block}"
             f"Square-off     : 03:15 PM\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"⏰ {self._now()}"
         )
+
+    # ── Nifty sentiment (one HTTP call per trade, never blocks) ────
+
+    @staticmethod
+    def nifty_sentiment_safe() -> str:
+        """Return Nifty sentiment word; 'neutral' on any error.
+        Uses UPSTOX_ACCESS_TOKEN (GitHub secret)."""
+        try:
+            token = Config.UPSTOX_ACCESS_TOKEN
+            if not token:
+                print("⚠️  Nifty sentiment: UPSTOX_ACCESS_TOKEN is missing")
+                return "neutral"
+            sent = get_nifty_sentiment(token)
+            if isinstance(sent, str) and sent.strip():
+                return sent.strip()
+            print(f"⚠️  Nifty sentiment: bad result {sent!r}")
+        except Exception as e:
+            print(f"⚠️  Nifty sentiment failed: {e}")
+        return "neutral"
 
     # ── ALERT 2: Entry Filled ─────────────────────────────────────
 
@@ -149,7 +180,10 @@ class TelegramPaper:
         position: Position,
         fill    : dict,
         slippage: dict,
+        nifty_sent: str | None = None,
     ) -> bool:
+        if not nifty_sent:
+            nifty_sent = self.nifty_sentiment_safe()
         stars     = "⭐⭐" if signal["confidence"] == "HIGH" else "⭐"
         score     = signal["total_score"]
         score_str = f"+{score}" if score > 0 else str(score)
@@ -217,6 +251,7 @@ class TelegramPaper:
             f"Spot Price : ₹{float(position.entry_spot):,.2f}\n"
             f"Strike     : {position.atm_strike} {position.direction} (ATM)\n"
             f"Expiry     : {position.expiry}\n"
+            f"Nifty Sent.    : nifty={nifty_sent}\n"
             f"Quantity   : {position.quantity} (Lot: {position.lot_size})\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"Signal LTP : ₹{float(slippage['signal_premium']):,.2f}\n"
