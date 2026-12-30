@@ -704,6 +704,12 @@ class PaperEngine:
                 print("✅ Paper Engine shutdown complete.")
                 sys.exit(0)
 
+            # ── Day stop → exit now (Trade 1 profit / Trade 2 closed) ──
+            if self.position is None:
+                day_stop = self._day_stop_reason()
+                if day_stop:
+                    self._shutdown_day(day_stop)
+
             # ── Active position → evaluate on every WS update ─────
             if self.position is not None:
                 force_exit = (
@@ -753,6 +759,40 @@ class PaperEngine:
                     print(f"📭 No signal | {_ist_time_str()}")
 
             time.sleep(Config.LOOP_INTERVAL_S)
+
+    # ── Day-stop shutdown ─────────────────────────────────────────
+
+    def _day_stop_reason(self) -> str:
+        """
+        Returns a reason when no more trades are allowed today:
+        Trade 1 profit exit, Trade 2 closed, max trades reached,
+        or daily loss limit hit.
+        """
+        if self.profitable_exit_today:
+            return "Day stop set (profitable exit or Trade 2 closed)"
+        if self.daily_trades >= Config.MAX_TRADES_DAY:
+            return f"Max {Config.MAX_TRADES_DAY} trades reached today"
+        daily_pnl = journal.get_daily_pnl()
+        if daily_pnl <= -Config.MAX_DAILY_LOSS:
+            return f"Daily loss limit ₹{Config.MAX_DAILY_LOSS} hit"
+        return ""
+
+    def _shutdown_day(self, reason: str):
+        """Stops the bot as soon as the day is done (no wait till 15:15)."""
+        print(f"🛑 Day stop: {reason} — stopping bot.")
+
+        daily_trades = journal.get_daily_trades()
+        self.tg.eod_summary(
+            session_number  = self.session_num,
+            trades          = daily_trades,
+            running_capital = self.running_capital,
+        )
+        self._check_30_session_report()
+        self._check_weekly_summary()
+
+        self.tg.stopped()
+        print("✅ Paper Engine shutdown complete.")
+        sys.exit(0)
 
     # ── Milestone reports ─────────────────────────────────────────
 
